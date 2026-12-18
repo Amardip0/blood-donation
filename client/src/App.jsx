@@ -1,160 +1,1078 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Activity, Bell, Droplet, HeartPulse, LayoutDashboard, Moon, Sun, Users, Hospital, ShieldCheck, Search, ArrowUpRight, MapPin, Clock3, Heart, Menu, X, Zap, CheckCircle2, LogIn, LogOut } from "lucide-react";
-import { AreaChart, Area, CartesianGrid, Tooltip, ResponsiveContainer, XAxis, YAxis, BarChart, Bar } from "recharts";
+import {
+  ArrowUpRight,
+  Bell,
+  Building2,
+  Droplet,
+  HeartPulse,
+  KeyRound,
+  LayoutDashboard,
+  Loader2,
+  LogIn,
+  LogOut,
+  Map as MapIcon,
+  MapPin,
+  Moon,
+  PhoneCall,
+  Search,
+  Settings,
+  ShieldCheck,
+  Sun,
+  Users,
+  Wifi,
+  WifiOff,
+  X
+} from "lucide-react";
 import { io } from "socket.io-client";
-import { api } from "./lib/api";
-import { groups, compatibleDonors } from "./lib/blood";
+import { api, getSocketUrl, setAccessToken } from "./lib/api";
+import { groups } from "./lib/blood";
+import AuthModal from "./components/AuthModal";
+import RequestModal from "./components/RequestModal";
+import ProfileModal from "./components/ProfileModal";
+import ModalDialog from "./components/ModalDialog";
+import OverviewView from "./components/OverviewView";
+import InventoryView from "./components/InventoryView";
+import DonorNetworkView from "./components/DonorNetworkView";
+import LiveMapView from "./components/LiveMapView";
+import AdminPortalLogin from "./components/AdminPortalLogin";
+import HospitalPortalLogin from "./components/HospitalPortalLogin";
+import HospitalShell from "./components/HospitalShell";
+import AdminShell from "./components/AdminShell";
+import DonorShell from "./components/DonorShell";
+import SeekerTrackView from "./components/SeekerTrackView";
+import { PixelBloodDrop } from "./components/PixelIcons";
 
-const sampleTrend = [{ day:"Mon", requests:18, donations:12 },{ day:"Tue",requests:25,donations:18 },{day:"Wed",requests:20,donations:16},{day:"Thu",requests:34,donations:25},{day:"Fri",requests:29,donations:22},{day:"Sat",requests:42,donations:32},{day:"Sun",requests:36,donations:30}];
-const initialStock = [{"group":"O-","units":12,"tone":"red"},{"group":"O+","units":42,"tone":"red"},{"group":"A-","units":18,"tone":"blue"},{"group":"A+","units":56,"tone":"blue"},{"group":"B-","units":14,"tone":"violet"},{"group":"B+","units":33,"tone":"violet"},{"group":"AB-","units":9,"tone":"green"},{"group":"AB+","units":21,"tone":"green"}];
+const emptyStock = groups.map((group) => ({ group, units: 0 }));
+
+const PUBLIC_TABS = [
+  { id: "Emergency Portal", icon: LayoutDashboard },
+  { id: "Find Donors", icon: Users },
+  { id: "Blood Banks", icon: Droplet },
+  { id: "Live Map", icon: MapIcon },
+  { id: "Track Request", icon: MapPin }
+];
+
+function getInitialDark() {
+  try {
+    const saved = localStorage.getItem("color-scheme");
+    if (saved === "light") return false;
+    if (saved === "dark") return true;
+  } catch {}
+  return typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: light)").matches ? false : true;
+}
+
+function parseTrackCodeFromPath() {
+  if (typeof window === "undefined") return "";
+  const match = window.location.pathname.match(/^\/track\/([A-Za-z0-9-]+)\/?$/i);
+  return match ? match[1].toUpperCase() : "";
+}
+
+function isAdminPortalPath() {
+  if (typeof window === "undefined") return false;
+  return /^\/(admin-portal\/login|secure-admin)\/?$/i.test(window.location.pathname);
+}
+
+function isHospitalPortalPath() {
+  if (typeof window === "undefined") return false;
+  return /^\/(hospital-portal\/login|hospital-portal)\/?$/i.test(window.location.pathname);
+}
+
+function loadSavedTracks() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem("lf_guest_tracks") || "[]");
+    return Array.isArray(parsed) ? parsed.slice(0, 8) : [];
+  } catch {
+    return [];
+  }
+}
 
 function App() {
-  const [dark, setDark] = useState(true);
-  const [page, setPage] = useState("Overview");
-  const [role, setRole] = useState("admin");
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const [bloodGroup, setBloodGroup] = useState("O-");
+  const initialTrack = parseTrackCodeFromPath();
+  const [dark, setDark] = useState(getInitialDark);
+  const [portalScreen, setPortalScreen] = useState(() =>
+    isAdminPortalPath() ? "admin" : isHospitalPortalPath() ? "hospital" : "public"
+  );
+  const [page, setPage] = useState(initialTrack ? "Track Request" : "Emergency Portal");
+  const [activeTrackingCode, setActiveTrackingCode] = useState(initialTrack);
+  const [savedTrackingCodes, setSavedTrackingCodes] = useState(loadSavedTracks);
   const [recipientGroup, setRecipientGroup] = useState("AB+");
-  const [stock, setStock] = useState(initialStock);
+  const [stock, setStock] = useState(emptyStock);
+  const [hospitals, setHospitals] = useState([]);
   const [requests, setRequests] = useState([]);
+  const [overview, setOverview] = useState(null);
   const [notice, setNotice] = useState("");
   const [user, setUser] = useState(null);
-  const [authOpen, setAuthOpen] = useState(false);
-  const [authMode, setAuthMode] = useState("login");
-  const [auth, setAuth] = useState({ name:"", email:"", password:"", role:"donor", bloodGroup:"O+" });
+  const [authModal, setAuthModal] = useState({ open: false, mode: "login", defaultRole: "donor" });
   const [requestOpen, setRequestOpen] = useState(false);
-  const [requestForm, setRequestForm] = useState({ patientName:"", bloodGroup:"O+", units:1, urgency:"critical", hospitalName:"", address:"" });
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [logoutBusy, setLogoutBusy] = useState(false);
+  const [gateOpen, setGateOpen] = useState(false);
+  const [gateKey, setGateKey] = useState("");
+  const [gateError, setGateError] = useState("");
+  const [gateLoading, setGateLoading] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState([]);
+  const [serverNotifications, setServerNotifications] = useState([]);
+  const [unreadServerNotifs, setUnreadServerNotifs] = useState(0);
   const [live, setLive] = useState(false);
+  const [isOnline, setIsOnline] = useState(typeof navigator !== "undefined" ? navigator.onLine : true);
+  const [connToast, setConnToast] = useState(null);
   const [search, setSearch] = useState("");
+  const [preselectedHospitalId, setPreselectedHospitalId] = useState("");
+  const notifRef = useRef(null);
+  const wasDisconnectedRef = useRef(false);
+
+  const pushNotification = useCallback((text, tone = "info") => {
+    setNotifications((old) => [
+      { id: `${Date.now()}-${Math.random()}`, text, tone, time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), unread: true },
+      ...old
+    ].slice(0, 20));
+  }, []);
+
+  const rememberTrackingCode = useCallback((code) => {
+    if (!code) return;
+    const clean = code.toUpperCase();
+    setSavedTrackingCodes((prev) => {
+      const next = [clean, ...prev.filter((c) => c !== clean)].slice(0, 8);
+      try {
+        localStorage.setItem("lf_guest_tracks", JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const openTrackingView = useCallback((code) => {
+    setPortalScreen("public");
+    if (code) {
+      const clean = code.toUpperCase();
+      setActiveTrackingCode(clean);
+      rememberTrackingCode(clean);
+      if (window.location.pathname !== `/track/${clean}`) {
+        window.history.pushState({}, "", `/track/${clean}`);
+      }
+    }
+    setPage("Track Request");
+  }, [rememberTrackingCode]);
+
+  const openHospitalPortal = useCallback(() => {
+    setPortalScreen("hospital");
+    window.history.pushState({}, "", "/hospital-portal/login");
+  }, []);
+
+  const openAdminPortal = useCallback(() => {
+    setPortalScreen("admin");
+    window.history.pushState({}, "", "/admin-portal/login");
+  }, []);
+
+  const navigateTo = useCallback((nextPage) => {
+    setPortalScreen("public");
+    const mapped =
+      nextPage === "Overview"
+        ? "Emergency Portal"
+        : nextPage === "Donor Network"
+          ? "Find Donors"
+          : nextPage === "Blood Inventory"
+            ? "Blood Banks"
+            : nextPage;
+    setPage(mapped);
+    if (
+      mapped !== "Track Request" &&
+      (window.location.pathname.startsWith("/track/") || isAdminPortalPath() || isHospitalPortalPath())
+    ) {
+      window.history.pushState({}, "", "/");
+    }
+  }, []);
+
+  // Hidden Admin shortcut: Ctrl + Shift + A
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        setGateError("");
+        setGateKey("");
+        setGateOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
-    const socket = io(import.meta.env.VITE_SOCKET_URL || "http://localhost:5000", { withCredentials:true, reconnectionAttempts:3 });
+    const onPopState = () => {
+      if (isAdminPortalPath()) setPortalScreen("admin");
+      else if (isHospitalPortalPath()) setPortalScreen("hospital");
+      else setPortalScreen("public");
+
+      const code = parseTrackCodeFromPath();
+      if (code) {
+        setActiveTrackingCode(code);
+        setPage("Track Request");
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const loadServerNotifications = useCallback(async (signedInUser) => {
+    if (!signedInUser) {
+      setServerNotifications([]);
+      setUnreadServerNotifs(0);
+      return;
+    }
+    try {
+      const res = await api("/notifications");
+      setServerNotifications(res.notifications || []);
+      setUnreadServerNotifs(res.unreadCount || 0);
+    } catch {}
+  }, []);
+
+  const loadNetworkData = useCallback(async (signedInUser) => {
+    const reqPath = signedInUser ? "/requests/mine" : "/requests";
+    const [ovRes, invRes, hospRes, reqRes] = await Promise.allSettled([
+      api("/analytics/overview"),
+      api("/inventory"),
+      api("/inventory/hospitals"),
+      api(reqPath)
+    ]);
+
+    if (ovRes.status === "fulfilled") setOverview(ovRes.value);
+    if (invRes.status === "fulfilled" && invRes.value?.byGroup) {
+      setStock(invRes.value.byGroup);
+    }
+    if (hospRes.status === "fulfilled") setHospitals(hospRes.value.hospitals || []);
+    if (reqRes.status === "fulfilled") setRequests(reqRes.value.requests || []);
+    if (signedInUser) loadServerNotifications(signedInUser);
+  }, [loadServerNotifications]);
+
+  useEffect(() => {
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) meta.content = dark ? "dark" : "light";
+    try {
+      localStorage.setItem("color-scheme", dark ? "dark" : "light");
+    } catch {}
+  }, [dark]);
+
+  useEffect(() => {
+    if (user && ["admin", "hospital", "donor"].includes(user.role)) return;
+    if (portalScreen === "admin") {
+      document.title = "Admin Portal Login | LifeFlow";
+      return;
+    }
+    if (portalScreen === "hospital") {
+      document.title = "Hospital Partner Portal | LifeFlow";
+      return;
+    }
+    const labelMap = {
+      "Emergency Portal": "LifeFlow — Real-Time Blood Donation & Emergency Network",
+      "Find Donors": "Donor Network | LifeFlow",
+      "Blood Banks": "Blood Banks | LifeFlow",
+      "Live Map": "Live Map | LifeFlow",
+      "Track Request": activeTrackingCode ? `Track ${activeTrackingCode} | LifeFlow` : "Track Request | LifeFlow"
+    };
+    document.title = labelMap[page] || `${page} | LifeFlow`;
+  }, [user, portalScreen, page, activeTrackingCode]);
+
+  useEffect(() => {
+    let active = true;
+    api("/auth/me", { skipRefresh: isAdminPortalPath() || isHospitalPortalPath() })
+      .then(({ user: me }) => {
+        if (!active) return;
+        setUser(me);
+        if ((me.role === "admin" && isAdminPortalPath()) || (me.role === "hospital" && isHospitalPortalPath())) {
+          setPortalScreen("public");
+          window.history.replaceState({}, "", "/");
+        }
+        loadNetworkData(me);
+      })
+      .catch(() => {
+        if (!active) return;
+        loadNetworkData(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [loadNetworkData]);
+
+  // Automatic logout on inactivity (15 mins) for administrator sessions
+  useEffect(() => {
+    if (user?.role !== "admin") return;
+    let timer;
+    const resetTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        try {
+          await api("/admin/logout", { method: "POST" });
+        } catch {}
+        setAccessToken(null);
+        setUser(null);
+        setNotice("Administrator session logged out due to inactivity.");
+        openAdminPortal();
+      }, 15 * 60 * 1000);
+    };
+    const events = ["mousemove", "keydown", "click", "scroll"];
+    events.forEach((ev) => window.addEventListener(ev, resetTimer, { passive: true }));
+    resetTimer();
+    return () => {
+      clearTimeout(timer);
+      events.forEach((ev) => window.removeEventListener(ev, resetTimer));
+    };
+  }, [user?.role, openAdminPortal]);
+
+  useEffect(() => {
+    const onOffline = () => {
+      setIsOnline(false);
+      wasDisconnectedRef.current = true;
+      setConnToast({ tone: "offline", text: "You are offline. Changes will sync once reconnected." });
+    };
+    const onOnline = () => {
+      setIsOnline(true);
+      if (wasDisconnectedRef.current) {
+        wasDisconnectedRef.current = false;
+        setConnToast({ tone: "reconnected", text: "Connection restored — syncing live network data." });
+        loadNetworkData(user);
+        setTimeout(() => setConnToast(null), 3500);
+      }
+    };
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [loadNetworkData, user]);
+
+  useEffect(() => {
+    if (!notifOpen) return;
+    const onDown = (e) => {
+      if (notifRef.current && !notifRef.current.contains(e.target)) setNotifOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [notifOpen]);
+
+  useEffect(() => {
+    const socket = io(getSocketUrl(), {
+      withCredentials: true,
+      reconnectionAttempts: 10,
+      transports: ["websocket", "polling"]
+    });
+
+    socket.on("connect", () => {
+      setLive(true);
+      if (wasDisconnectedRef.current) {
+        wasDisconnectedRef.current = false;
+        setConnToast({ tone: "reconnected", text: "Live Socket.IO reconnected — data synced." });
+        loadNetworkData(user);
+        setTimeout(() => setConnToast(null), 3500);
+      }
+    });
     socket.on("connected", () => setLive(true));
-    socket.on("critical-request", data => setNotice(`Critical ${data.bloodGroup} request at ${data.hospitalName}`));
-    socket.on("inventory-updated", data => setStock(old => old.map(x => x.group === data.bloodGroup ? {...x, units:data.units} : x)));
-    socket.on("request-status", data => setRequests(old => old.map(x => x._id === data.requestId ? {...x, status:data.status} : x)));
-    return () => socket.disconnect();
-  }, []);
+    socket.on("disconnect", () => {
+      setLive(false);
+      wasDisconnectedRef.current = true;
+      setConnToast({ tone: "offline", text: "Live sync interrupted. Reconnecting..." });
+    });
 
-  useEffect(() => {
-    api("/auth/me").then(({user}) => setUser(user)).catch(() => {});
-    api("/inventory").then(({inventory}) => {
-      if (inventory?.length) setStock(initialStock.map(s => ({...s, units: inventory.filter(i=>i.bloodGroup===s.group).reduce((n,i)=>n+i.units,0)})));
-    }).catch(() => {});
-  }, []);
+    socket.on("critical-request", (data) => {
+      const msg = `Critical ${data.bloodGroup} (${data.units || 1}u) alert at ${data.hospitalName}`;
+      setNotice(msg);
+      pushNotification(msg, "critical");
+    });
 
-  const nav = useMemo(() => {
-    const base = [{label:"Overview",icon:LayoutDashboard},{label:"Blood Inventory",icon:Droplet},{label:"Blood Requests",icon:HeartPulse},{label:"Donor Network",icon:Users}];
-    if (role === "admin") base.push({label:"User Management",icon:ShieldCheck},{label:"Analytics",icon:Activity});
-    if (role === "hospital") base.push({label:"Appointments",icon:Clock3},{label:"Emergency Broadcast",icon:Zap});
-    if (role === "donor") base.push({label:"My Donations",icon:Heart},{label:"Eligibility",icon:CheckCircle2});
-    if (role === "seeker") base.push({label:"Track Request",icon:MapPin});
-    return base;
-  }, [role]);
+    socket.on("request-created", (created) => {
+      setRequests((old) => (old.some((r) => r._id === created._id) ? old : [created, ...old]));
+      api("/analytics/overview").then(setOverview).catch(() => {});
+    });
 
-  async function submitAuth(e) {
-    e.preventDefault();
-    try {
-      const result = await api(`/auth/${authMode === "login" ? "login" : "register"}`, { method:"POST", body:JSON.stringify(auth) });
-      setUser(result.user); setRole(result.user.role); setAuthOpen(false); setNotice(`Welcome${result.user.name ? ", " + result.user.name : ""}!`);
-    } catch(err) { setNotice(err.message); }
+    socket.on("request-updated", (updated) => {
+      setRequests((old) => old.map((r) => (r._id === updated._id ? updated : r)));
+      api("/analytics/overview").then(setOverview).catch(() => {});
+    });
+
+    socket.on("request-status", (data) => {
+      setRequests((old) =>
+        old.map((x) =>
+          x._id === data.requestId
+            ? {
+                ...x,
+                status: data.status,
+                unitsPledged: data.unitsPledged ?? x.unitsPledged,
+                unitsFulfilled: data.unitsFulfilled ?? x.unitsFulfilled,
+                matchedCount: data.matchedCount ?? x.matchedCount
+              }
+            : x
+        )
+      );
+      pushNotification(`Request ${data.trackingCode || ""} updated to ${String(data.status).replaceAll("_", " ")}`);
+    });
+
+    socket.on("inventory-updated", (data) => {
+      if (Array.isArray(data.byGroup)) {
+        setStock(data.byGroup);
+      } else if (typeof data.totalGroupUnits === "number") {
+        setStock((old) => old.map((x) => (x.group === data.bloodGroup ? { ...x, units: data.totalGroupUnits } : x)));
+      }
+      api("/inventory/hospitals").then((r) => setHospitals(r.hospitals || [])).catch(() => {});
+      api("/analytics/overview").then(setOverview).catch(() => {});
+    });
+
+    socket.on("appointment-updated", () => {
+      api("/analytics/overview").then(setOverview).catch(() => {});
+    });
+
+    const handleServerNotifEvent = (data, isReply = false) => {
+      if (!user) return;
+      const targeted = user.role === "admin" || (Array.isArray(data.recipientIds) && data.recipientIds.includes(user.id));
+      if (!targeted) return;
+      loadServerNotifications(user);
+      if (data.senderId && data.senderId !== user.id) {
+        const text = isReply
+          ? `Reply from ${data.senderName}: ${data.title}`
+          : `${data.senderName}: ${data.title}`;
+        setNotice(text);
+        pushNotification(text, data.severity === "critical" ? "critical" : "info");
+      }
+    };
+
+    socket.on("notification:new", (data) => handleServerNotifEvent(data, false));
+    socket.on("notification:reply", (data) => handleServerNotifEvent(data, true));
+
+    return () => {
+      socket.disconnect();
+    };
+  }, [pushNotification, loadNetworkData, loadServerNotifications, user]);
+
+  function handleAuthSuccess(signedInUser) {
+    setUser(signedInUser);
+    setPortalScreen("public");
+    if (isAdminPortalPath() || isHospitalPortalPath()) {
+      window.history.replaceState({}, "", "/");
+    }
+    setPage("Emergency Portal");
+    loadNetworkData(signedInUser);
   }
 
-  async function submitRequest(e) {
-    e.preventDefault();
-    try {
-      const result = await api("/requests", { method:"POST", body:JSON.stringify({...requestForm, units:Number(requestForm.units)}) });
-      setRequests(old => [result.request, ...old]); setRequestOpen(false); setNotice("Blood request submitted successfully.");
-    } catch(err) { setNotice(err.message + " — sign in and ensure the API is running."); }
+  function requestLogoutConfirm() {
+    setLogoutConfirmOpen(true);
   }
 
-  async function updateUnits(group, units) {
-    setStock(old => old.map(x => x.group === group ? {...x, units} : x));
-    if (user && ["hospital","admin"].includes(role)) {
-      try { await api(`/inventory/${group}`, { method:"PUT", body:JSON.stringify({units}) }); }
-      catch(err) { setNotice(err.message); }
+  async function confirmLogout() {
+    setLogoutBusy(true);
+    const role = user?.role;
+    const path = role === "admin" ? "/admin/logout" : role === "hospital" ? "/hospital/logout" : "/auth/logout";
+    try {
+      await api(path, { method: "POST" });
+    } catch {}
+    setLogoutBusy(false);
+    setLogoutConfirmOpen(false);
+    setAccessToken(null);
+    setUser(null);
+    navigateTo("Emergency Portal");
+    setNotice("Signed out.");
+    loadNetworkData(null);
+  }
+
+  const logoutConfirmModal = (
+    <ModalDialog
+      open={logoutConfirmOpen}
+      onClose={() => {
+        if (!logoutBusy) setLogoutConfirmOpen(false);
+      }}
+      title="Confirm Sign Out"
+      eyebrow="SESSION SAFETY"
+    >
+      <div className="modal-form">
+        {user && (
+          <div className="confirm-box">
+            Signed in as <strong>{user.hospitalName || user.name}</strong> ({user.role})
+          </div>
+        )}
+        <p className="subheading">
+          Are you sure you want to sign out? If you clicked the sign-out button by mistake, stay signed in.
+        </p>
+        <div className="confirm-actions">
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setLogoutConfirmOpen(false)}
+            disabled={logoutBusy}
+          >
+            Stay Signed In
+          </button>
+          <button
+            type="button"
+            className="btn-danger"
+            onClick={confirmLogout}
+            disabled={logoutBusy}
+          >
+            {logoutBusy ? <Loader2 size={15} className="spin" /> : <LogOut size={15} />}
+            {logoutBusy ? "Signing out..." : "Yes, Sign Out"}
+          </button>
+        </div>
+      </div>
+    </ModalDialog>
+  );
+
+  async function verifyAdminGate(e) {
+    e.preventDefault();
+    setGateError("");
+    setGateLoading(true);
+    try {
+      await api("/admin/verify-gate", {
+        method: "POST",
+        skipRefresh: true,
+        body: JSON.stringify({ passkey: gateKey })
+      });
+      setGateOpen(false);
+      setGateKey("");
+      openAdminPortal();
+    } catch (err) {
+      setGateError(err.message);
+    } finally {
+      setGateLoading(false);
     }
   }
 
-  async function logout() {
-    try { await api("/auth/logout", {method:"POST"}); } catch {}
-    setUser(null); setRole("admin"); setNotice("Signed out.");
+  function handleRequestCreated(result) {
+    const created = result.request || result;
+    const code = result.trackingCode || created.trackingCode;
+    setRequests((old) => [created, ...old.filter((r) => r._id !== created._id)]);
+    api("/analytics/overview").then(setOverview).catch(() => {});
+    if (code) {
+      rememberTrackingCode(code);
+      if (user?.role === "hospital" || user?.role === "admin") {
+        setNotice(`Patient blood request created! Tracking code: ${code}`);
+      } else {
+        openTrackingView(code);
+        setNotice(`Emergency request created! Tracking code: ${code}`);
+      }
+    } else {
+      setNotice("Blood request submitted successfully.");
+    }
   }
 
-  const totalUnits = stock.reduce((n, x) => n + x.units, 0);
-  const critical = requests.filter(r => r.urgency === "critical" && r.status !== "fulfilled").length;
+  function handleRequestUpdated(updated) {
+    setRequests((old) => old.map((r) => (r._id === updated._id ? updated : r)));
+    api("/analytics/overview").then(setOverview).catch(() => {});
+  }
 
-  return <div className={dark ? "app dark" : "app light"}>
-    <header className="topbar">
-      <button className="icon-btn mobile-menu" onClick={()=>setMobileOpen(!mobileOpen)} aria-label="Toggle menu">{mobileOpen?<X/>:<Menu/>}</button>
-      <button className="brand" onClick={()=>setPage("Overview")}><span className="brand-mark"><HeartPulse size={23}/></span><span>Life<span className="brand-red">Flow</span><small>DONATION NETWORK</small></span></button>
-      <div className="top-search"><Search size={17}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search donors, requests, blood groups..." /></div>
-      <div className="top-actions">
-        <span className="live-pill"><i/> {live ? "LIVE" : "DEMO MODE"}</span>
-        <button className="icon-btn notification" onClick={()=>setNotice(critical ? `${critical} critical request(s) need attention.` : "You are all caught up.")} aria-label="Notifications"><Bell size={19}/><b>{critical}</b></button>
-        <button className="icon-btn" onClick={()=>setDark(!dark)} aria-label="Toggle theme">{dark?<Sun size={19}/>:<Moon size={19}/>}</button>
-        {user ? <button className="profile-chip" onClick={logout}><span className="avatar">{user.name?.[0]?.toUpperCase() || "U"}</span><span>{user.name}<small>Sign out</small></span><LogOut size={15}/></button> : <button className="sign-in" onClick={()=>setAuthOpen(true)}><LogIn size={16}/> Sign in</button>}
-      </div>
-    </header>
+  // 1. Dedicated Admin Login Screen
+  if (portalScreen === "admin" && user?.role !== "admin") {
+    return <AdminPortalLogin onSuccess={handleAuthSuccess} onExit={() => navigateTo("Emergency Portal")} />;
+  }
 
-    <div className="layout">
-      <AnimatePresence>{mobileOpen && <motion.div className="mobile-backdrop" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onClick={()=>setMobileOpen(false)}/>}</AnimatePresence>
-      <aside className={`sidebar ${mobileOpen?"sidebar-open":""}`}>
-        <div className="workspace-label">WORKSPACE</div>
-        <div className="role-select"><span className="role-dot"/><select value={role} onChange={e=>{setRole(e.target.value);setPage("Overview")}} aria-label="Preview role"><option value="admin">Administrator view</option><option value="hospital">Hospital / Blood bank</option><option value="donor">Donor workspace</option><option value="seeker">Recipient workspace</option></select></div>
-        <nav>{nav.map(item=><button key={item.label} className={`nav-item ${page===item.label?"active":""}`} onClick={()=>{setPage(item.label);setMobileOpen(false)}}><item.icon size={18}/><span>{item.label}</span>{item.label==="Blood Requests"&&critical>0&&<b>{critical}</b>}</button>)}</nav>
-        <div className="sidebar-bottom"><div className="help-card"><span className="help-icon"><HeartPulse size={18}/></span><strong>Emergency support</strong><p>Need blood urgently? Create a request and notify eligible donors.</p><button onClick={()=>setRequestOpen(true)}>Request blood <ArrowUpRight size={15}/></button></div><div className="sidebar-foot"><span className="status-dot"/> Secure network <span>v1.0</span></div></div>
-      </aside>
+  // 2. Dedicated Hospital Partner Login / Application Screen
+  if (portalScreen === "hospital" && user?.role !== "hospital") {
+    return <HospitalPortalLogin onSuccess={handleAuthSuccess} onExit={() => navigateTo("Emergency Portal")} />;
+  }
 
-      <main className="main">
-        <div className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> LIFE-SAVING NETWORK</div><h1>{page==="Overview" ? "Good things happen when we connect." : page}</h1><p className="subheading">{page==="Overview"?"Your network at a glance. Every number represents a chance to save a life.":`Manage ${page.toLowerCase()} and coordinate the next life-saving action.`}</p></div><div className="welcome-actions"><button className="btn-secondary" onClick={()=>setRequestOpen(true)}><Droplet size={16}/> New request</button><button className="btn-primary" onClick={()=>setPage("Blood Inventory")}><Activity size={16}/> View inventory</button></div></div>
-        {notice && <motion.button className="notice" initial={{opacity:0,y:-8}} animate={{opacity:1,y:0}} onClick={()=>setNotice("")}><Bell size={16}/>{notice}<X size={15}/></motion.button>}
-        <AnimatePresence mode="wait"><motion.div key={page} initial={{opacity:0,y:10}} animate={{opacity:1,y:0}} exit={{opacity:0,y:-5}} transition={{duration:.22}}>
-          {page==="Overview" && <>
-            <section className="hero-banner"><div className="hero-copy"><span className="hero-label"><span className="pulse-dot"/> EVERY SECOND COUNTS</span><h2>Be the reason<br/><em>someone lives.</em></h2><p>Help bridge the gap between donors and people waiting for a second chance.</p><div className="hero-actions"><button className="btn-white" onClick={()=>setRequestOpen(true)}>Request blood <ArrowUpRight size={16}/></button><button className="btn-outline-white" onClick={()=>{setRole("donor");setAuthOpen(true);setAuthMode("register");setAuth(a=>({...a,role:"donor"}))}}>Become a donor</button></div></div><div className="hero-art"><div className="orbit orbit-one"/><div className="orbit orbit-two"/><div className="orbit orbit-three"/><div className="heart-core"><HeartPulse size={66}/></div><span className="float-tag tag-one"><Droplet size={15}/> A+ match</span><span className="float-tag tag-two"><MapPin size={15}/> Nearby donor</span><span className="float-tag tag-three"><CheckCircle2 size={15}/> Verified</span></div><div className="hero-wave"/></section>
-            <div className="section-head"><div><h3>Network overview</h3><p>Operational snapshot · refreshes with connected events</p></div><span className="date-chip"><Activity size={14}/> Live activity</span></div>
-            <div className="metric-grid">
-              <Metric icon={Users} label="Registered donors" value="2,480" delta="+12.8%" foot="vs. last month" tone="red"/>
-              <Metric icon={HeartPulse} label="Active requests" value={String(12+requests.filter(r=>r.status!=="fulfilled").length)} delta="Needs attention" foot="Across the network" tone="orange"/>
-              <Metric icon={Droplet} label="Available units" value={totalUnits.toLocaleString()} delta="8 blood groups" foot="Sample inventory until synced" tone="green"/>
-              <Metric icon={CheckCircle2} label="Lives supported" value="1,864" delta="+8.2%" foot="Illustrative sample metric" tone="blue"/>
+  // 3. Dedicated Administrator Command Shell
+  if (user?.role === "admin") {
+    return (
+      <>
+        <AdminShell
+          user={user}
+          live={live && isOnline}
+          overview={overview}
+          stock={stock}
+          requests={requests}
+          notice={notice}
+          setNotice={setNotice}
+          onOpenRequest={() => setRequestOpen(true)}
+          onUpdateRequest={handleRequestUpdated}
+          onOpenTracking={openTrackingView}
+          onRefreshData={() => loadNetworkData(user)}
+          notifications={serverNotifications}
+          unreadNotifCount={unreadServerNotifs}
+          onRefreshNotifications={() => loadServerNotifications(user)}
+          onLogout={requestLogoutConfirm}
+        />
+        <RequestModal
+          open={requestOpen}
+          user={user}
+          hospitals={hospitals}
+          onClose={() => setRequestOpen(false)}
+          onCreated={handleRequestCreated}
+        />
+        <div className="app dark" style={{ minHeight: 0, background: "none" }}>
+          {logoutConfirmModal}
+        </div>
+      </>
+    );
+  }
+
+  // 4. Dedicated Hospital Partner Operations Shell
+  if (user?.role === "hospital") {
+    return (
+      <>
+        <HospitalShell
+          user={user}
+          live={live && isOnline}
+          stock={stock}
+          hospitals={hospitals}
+          requests={requests}
+          notice={notice}
+          setNotice={setNotice}
+          onOpenRequest={() => setRequestOpen(true)}
+          onOpenProfile={() => setProfileOpen(true)}
+          onStockSaved={(byGroup) => {
+            setStock(byGroup);
+            api("/inventory/hospitals").then((r) => setHospitals(r.hospitals || [])).catch(() => {});
+          }}
+          onUpdateRequest={handleRequestUpdated}
+          onOpenTracking={openTrackingView}
+          onRefreshData={() => loadNetworkData(user)}
+          notifications={serverNotifications}
+          unreadNotifCount={unreadServerNotifs}
+          onRefreshNotifications={() => loadServerNotifications(user)}
+          onLogout={requestLogoutConfirm}
+        />
+        <RequestModal
+          open={requestOpen}
+          user={user}
+          hospitals={hospitals}
+          onClose={() => setRequestOpen(false)}
+          onCreated={handleRequestCreated}
+        />
+        <ProfileModal
+          open={profileOpen}
+          user={user}
+          onClose={() => setProfileOpen(false)}
+          onUpdated={setUser}
+          onNotice={setNotice}
+        />
+        <div className="app dark" style={{ minHeight: 0, background: "none" }}>
+          {logoutConfirmModal}
+        </div>
+      </>
+    );
+  }
+
+  // 5. Dedicated Donor Mission Shell (NO Seeker/Request-Creation Clutter)
+  if (user?.role === "donor") {
+    return (
+      <>
+        <DonorShell
+          user={user}
+          live={live && isOnline}
+          hospitals={hospitals}
+          requests={requests}
+          notice={notice}
+          setNotice={setNotice}
+          preselectedHospitalId={preselectedHospitalId}
+          setPreselectedHospitalId={setPreselectedHospitalId}
+          onUserUpdated={setUser}
+          onUpdateRequest={handleRequestUpdated}
+          onOpenProfile={() => setProfileOpen(true)}
+          notifications={serverNotifications}
+          unreadNotifCount={unreadServerNotifs}
+          onRefreshNotifications={() => loadServerNotifications(user)}
+          onLogout={requestLogoutConfirm}
+        />
+        <ProfileModal
+          open={profileOpen}
+          user={user}
+          onClose={() => setProfileOpen(false)}
+          onUpdated={setUser}
+          onNotice={setNotice}
+        />
+        <div className="app dark" style={{ minHeight: 0, background: "none" }}>
+          {logoutConfirmModal}
+        </div>
+      </>
+    );
+  }
+
+  // 6. Clean Public / Seeker Portal (matching the Hospital Shell topbar + pill strip layout!)
+  const criticalRequests = requests.filter(
+    (r) => r.urgency === "critical" && !["fulfilled", "cancelled"].includes(r.status)
+  );
+  const critical = criticalRequests.length;
+  const unreadNotifs = notifications.filter((n) => n.unread).length;
+
+  return (
+    <div className={`${dark ? "app dark" : "app light"} public-shell`}>
+      <header className="shell-topbar">
+        <div className="shell-brand-group">
+          <button
+            type="button"
+            className="brand"
+            onClick={() => navigateTo("Emergency Portal")}
+            onDoubleClick={() => {
+              setGateError("");
+              setGateKey("");
+              setGateOpen(true);
+            }}
+          >
+            <span className="brand-mark">
+              <HeartPulse size={21} />
+            </span>
+            <span>
+              Life<span className="brand-red">Flow</span>
+              <small>BLOOD NETWORK</small>
+            </span>
+          </button>
+          <span className={`topbar-role-pill ${user?.role || "guest"}`}>
+            {user ? "SEEKER PORTAL" : "PUBLIC / GUEST"}
+          </span>
+        </div>
+
+        <div className="top-search">
+          <Search size={16} />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Quick search city, pincode, or blood group..."
+            aria-label="Quick search city or blood group"
+          />
+          {search && (
+            <button type="button" className="clear-search" onClick={() => setSearch("")} aria-label="Clear search">
+              <X size={14} />
+            </button>
+          )}
+        </div>
+
+        <div className="shell-actions">
+          <span className={`live-pill ${live && isOnline ? "connected" : "offline"}`}>
+            <i /> <PixelBloodDrop size={12} /> {live && isOnline ? "LIVE BLOOD NETWORK" : "RECONNECTING"}
+          </span>
+
+          <div className="notif-wrap" ref={notifRef}>
+            <button
+              type="button"
+              className={`icon-btn notification ${critical > 0 ? "has-critical" : ""}`}
+              onClick={() => {
+                setNotifOpen((o) => !o);
+                setNotifications((old) => old.map((n) => ({ ...n, unread: false })));
+              }}
+              aria-label="Live critical alerts"
+            >
+              <Bell size={18} />
+              {(unreadNotifs > 0 || critical > 0) && <b>{unreadNotifs || critical}</b>}
+            </button>
+
+            {notifOpen && (
+              <div className="notif-popover" role="region" aria-label="Notifications">
+                <div className="notif-head">
+                  <strong>Live critical alerts</strong>
+                  {notifications.length > 0 && (
+                    <button type="button" className="link-btn" onClick={() => setNotifications([])}>
+                      Clear
+                    </button>
+                  )}
+                </div>
+                {critical > 0 && (
+                  <button
+                    type="button"
+                    className="notif-item critical"
+                    onClick={() => {
+                      navigateTo("Track Request");
+                      setNotifOpen(false);
+                    }}
+                  >
+                    <strong>{critical} critical blood request(s) active</strong>
+                    <span>Track or pledge as a donor</span>
+                  </button>
+                )}
+                {notifications.length === 0 && critical === 0 ? (
+                  <p className="notif-empty">All caught up. Real-time alerts appear here.</p>
+                ) : (
+                  notifications.map((n) => (
+                    <div key={n.id} className={`notif-item ${n.tone === "critical" ? "critical" : ""}`}>
+                      <strong>{n.text}</strong>
+                      <span>{n.time}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setDark((d) => !d)}
+            aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+          >
+            {dark ? <Sun size={18} /> : <Moon size={18} />}
+          </button>
+
+          <button type="button" className="btn-primary sm" onClick={() => setRequestOpen(true)}>
+            + Request Blood
+          </button>
+
+          {user ? (
+            <div className="user-menu">
+              <button type="button" className="profile-chip" onClick={() => setProfileOpen(true)}>
+                <span className="avatar">{user.name?.[0]?.toUpperCase() || "U"}</span>
+                <span>{user.name}</span>
+                <Settings size={14} />
+              </button>
+              <button type="button" className="icon-btn" onClick={requestLogoutConfirm} title="Sign out">
+                <LogOut size={16} />
+              </button>
             </div>
-            <div className="chart-grid"><section className="panel chart-panel"><div className="panel-head"><div><h3>Donation activity</h3><p>Requests vs. successful donations</p></div><span className="chart-legend"><i/> Requests <i className="legend-mint"/> Donations</span></div><div className="chart-area"><ResponsiveContainer width="100%" height="100%"><AreaChart data={sampleTrend} margin={{top:10,right:6,left:-22,bottom:0}}><defs><linearGradient id="redFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#C8102E" stopOpacity={.24}/><stop offset="100%" stopColor="#C8102E" stopOpacity={0}/></linearGradient></defs><CartesianGrid strokeDasharray="3 5" vertical={false} stroke="var(--grid)"/><XAxis dataKey="day" axisLine={false} tickLine={false} tick={{fill:"var(--muted)",fontSize:11}}/><YAxis axisLine={false} tickLine={false} tick={{fill:"var(--muted)",fontSize:11}}/><Tooltip contentStyle={{background:"var(--panel)",border:"1px solid var(--border)",borderRadius:12,color:"var(--text)"}}/><Area type="monotone" dataKey="requests" stroke="#C8102E" strokeWidth={2.5} fill="url(#redFill)"/><Area type="monotone" dataKey="donations" stroke="#10B981" strokeWidth={2.5} fill="transparent"/></AreaChart></ResponsiveContainer></div></section>
-              <section className="panel stock-panel"><div className="panel-head"><div><h3>Blood inventory</h3><p>Units available by group</p></div><button className="text-link" onClick={()=>setPage("Blood Inventory")}>Manage <ArrowUpRight size={14}/></button></div><div className="stock-list">{stock.slice(0,5).map(s=><div className="stock-row" key={s.group}><span className={`blood-badge ${s.tone}`}>{s.group}</span><div className="stock-track"><i style={{width:`${Math.min(100,s.units/60*100)}%`}}/></div><strong>{s.units}</strong><span className={s.units<15?"low-stock":"stock-ok"}>{s.units<15?"Low":"Good"}</span></div>)}</div><button className="wide-link" onClick={()=>setPage("Blood Inventory")}>View all 8 blood groups <ArrowUpRight size={15}/></button></section></div>
-            <div className="lower-grid"><section className="panel"><div className="panel-head"><div><h3>Urgent blood requests</h3><p>Prioritize requests that need immediate action</p></div><button className="text-link" onClick={()=>setPage("Blood Requests")}>View all <ArrowUpRight size={14}/></button></div>{requests.length===0?<div className="empty-state"><span><HeartPulse size={24}/></span><strong>You're all caught up</strong><p>New requests will appear here when submitted.</p><button className="btn-secondary" onClick={()=>setRequestOpen(true)}>Create a request</button></div>:requests.slice(0,4).map(r=><div className="request-row" key={r._id}><span className="blood-badge red">{r.bloodGroup}</span><div className="request-info"><strong>{r.hospitalName}</strong><p>{r.patientName} · {r.units} unit(s)</p></div><span className={`status ${r.status}`}>{r.status?.replaceAll("_"," ")}</span></div>)}</section>
-              <section className="panel compatibility-panel"><div className="panel-head"><div><h3>Compatibility finder</h3><p>Red blood cell compatibility reference</p></div><span className="mini-icon"><Activity size={17}/></span></div><label className="field-label">Recipient blood group</label><div className="group-select-grid">{groups.map(g=><button key={g} onClick={()=>setRecipientGroup(g)} className={`group-choice ${recipientGroup===g?"selected":""}`}>{g}</button>)}</div><div className="compatible-result"><div><span className="result-label">Compatible donor groups</span><strong>{compatibleDonors(recipientGroup).length} groups</strong></div><div className="compatible-tags">{compatibleDonors(recipientGroup).map(g=><span key={g}>{g}</span>)}</div></div><p className="disclaimer">Reference only. Clinical staff must confirm compatibility and crossmatch before transfusion.</p></section></div>
-          </>}
-          {page==="Blood Inventory" && <section className="panel inventory-page"><div className="panel-head"><div><h3>Blood stock management</h3><p>Adjust unit counts. Hospital/admin sign-in is required to save changes.</p></div><span className="date-chip">{totalUnits} total units</span></div><div className="inventory-grid">{stock.map(s=><div className="inventory-card" key={s.group}><div className="inventory-card-head"><span className={`blood-badge ${s.tone}`}>{s.group}</span><span className={s.units<15?"low-stock":"stock-ok"}>{s.units<15?"Restock needed":"In stock"}</span></div><strong className="inventory-number">{s.units}<small> units</small></strong><input type="range" min="0" max="100" value={s.units} onChange={e=>updateUnits(s.group,Number(e.target.value))}/><div className="range-labels"><span>0 units</span><span>100 units</span></div><div className="inventory-actions"><button onClick={()=>updateUnits(s.group,Math.max(0,s.units-1))}>−</button><span>{s.units} units</span><button onClick={()=>updateUnits(s.group,Math.min(100,s.units+1))}>+</button></div></div>)}</div></section>}
-          {page==="Blood Requests" && <section className="panel"><div className="panel-head"><div><h3>Blood request queue</h3><p>Track requests and their current status</p></div><button className="btn-primary" onClick={()=>setRequestOpen(true)}>+ New request</button></div>{requests.length===0?<div className="empty-state"><span><Droplet size={24}/></span><strong>No requests in this session</strong><p>Create a request to see the request workflow.</p></div>:requests.map(r=><div className="request-row" key={r._id}><span className="blood-badge red">{r.bloodGroup}</span><div className="request-info"><strong>{r.hospitalName} · {r.patientName}</strong><p>{r.address} · {r.units} unit(s)</p></div><span className={`status ${r.status}`}>{r.status?.replaceAll("_"," ")}</span></div>)}</section>}
-          {page==="Donor Network" && <section className="panel"><div className="panel-head"><div><h3>Donor network</h3><p>Donor directory is protected and will populate from verified accounts.</p></div><span className="date-chip"><Users size={14}/> Matching</span></div><div className="empty-state"><span><Users size={24}/></span><strong>Find compatible donors</strong><p>Critical broadcasts target verified, available donors by blood group. Add a location-aware search service before enabling radius-based dispatch.</p><button className="btn-secondary" onClick={()=>setRequestOpen(true)}>Create blood request</button></div></section>}
-          {page==="User Management" && <AdminUsers setNotice={setNotice}/>}
-          {page==="Analytics" && <section className="panel chart-panel"><div className="panel-head"><div><h3>Network analytics</h3><p>Illustrative weekly request volume</p></div></div><div className="chart-area tall"><ResponsiveContainer width="100%" height="100%"><BarChart data={sampleTrend}><CartesianGrid strokeDasharray="3 5" vertical={false} stroke="var(--grid)"/><XAxis dataKey="day" axisLine={false} tickLine={false} tick={{fill:"var(--muted)"}}/><YAxis axisLine={false} tickLine={false} tick={{fill:"var(--muted)"}}/><Tooltip/><Bar dataKey="requests" fill="#C8102E" radius={[5,5,0,0]}/><Bar dataKey="donations" fill="#10B981" radius={[5,5,0,0]}/></BarChart></ResponsiveContainer></div><p className="disclaimer">Chart uses bundled sample values. Connect verified backend analytics before operational use.</p></section>}
-          {!["Overview","Blood Inventory","Blood Requests","Donor Network","User Management","Analytics"].includes(page) && <section className="panel"><div className="empty-state"><span><Activity size={24}/></span><strong>{page}</strong><p>This workspace section is scaffolded. Connect the relevant appointment, eligibility, donation history, or request-tracking workflow before production use.</p></div></section>}
-        </motion.div></AnimatePresence>
-        <footer className="footer"><span>© 2026 LifeFlow Network</span><span><i className="status-dot"/> Built for safer connections</span><button onClick={()=>setNotice("For a life-threatening emergency, contact your local emergency service or hospital directly.")}>Emergency guidance</button></footer>
+          ) : (
+            <button
+              type="button"
+              className="btn-secondary sm"
+              onClick={() => setAuthModal({ open: true, mode: "login", defaultRole: "donor" })}
+            >
+              <LogIn size={15} /> Sign in
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Emergency Ticker Banner */}
+      {criticalRequests.length > 0 && (
+        <div className="emergency-ticker" role="alert">
+          <div className="ticker-left">
+            <span className="ticker-dot" />
+            <strong>CRITICAL EMERGENCY:</strong>
+            <span>
+              {criticalRequests[0].bloodGroup} ({criticalRequests[0].unitsPledged || 0}/
+              {criticalRequests[0].unitsRequired || criticalRequests[0].units} units) needed at{" "}
+              {criticalRequests[0].hospitalName}
+            </span>
+          </div>
+          <button type="button" className="ticker-cta" onClick={() => navigateTo("Find Donors")}>
+            Find Compatible Donors <ArrowUpRight size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* Horizontal Pill Navigation Strip (Hospital Shell Style) */}
+      <nav className="shell-nav-strip" aria-label="Public navigation">
+        {PUBLIC_TABS.map((t) => (
+          <button
+            type="button"
+            key={t.id}
+            className={`shell-tab-btn ${page === t.id ? "active" : ""}`}
+            onClick={() => navigateTo(t.id)}
+          >
+            <t.icon size={15} />
+            <span>{t.id}</span>
+          </button>
+        ))}
+
+        <button type="button" className="shell-tab-btn partner-pill" onClick={openHospitalPortal}>
+          <Building2 size={15} />
+          <span>Hospital Partner Portal</span>
+          <ArrowUpRight size={13} />
+        </button>
+      </nav>
+
+      <main className="shell-main">
+        {notice && (
+          <motion.div className="notice" initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} role="status">
+            <Bell size={16} />
+            <span>{notice}</span>
+            <button type="button" className="notice-close" onClick={() => setNotice("")} aria-label="Dismiss notice">
+              <X size={15} />
+            </button>
+          </motion.div>
+        )}
+
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={page}
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.18 }}
+          >
+            {page === "Emergency Portal" && (
+              <OverviewView
+                user={user}
+                activeRole="seeker"
+                overview={overview}
+                stock={stock}
+                requests={requests}
+                recipientGroup={recipientGroup}
+                setRecipientGroup={setRecipientGroup}
+                onOpenRequest={() => setRequestOpen(true)}
+                onOpenRegisterDonor={() => setAuthModal({ open: true, mode: "register", defaultRole: "donor" })}
+                onOpenTracking={openTrackingView}
+                onUserUpdated={setUser}
+                onUpdateRequest={handleRequestUpdated}
+                onNotice={setNotice}
+                onNavigate={navigateTo}
+              />
+            )}
+
+            {page === "Find Donors" && (
+              <DonorNetworkView user={user} search={search} onOpenRequest={() => setRequestOpen(true)} />
+            )}
+
+            {page === "Blood Banks" && (
+              <InventoryView
+                user={user}
+                stock={stock}
+                hospitals={hospitals}
+                search={search}
+                onStockSaved={setStock}
+                onNotice={setNotice}
+              />
+            )}
+
+            {page === "Live Map" && (
+              <LiveMapView
+                user={user}
+                live={live}
+                search={search}
+                onOpenRequest={() => setRequestOpen(true)}
+                onNavigate={navigateTo}
+              />
+            )}
+
+            {page === "Track Request" && (
+              <SeekerTrackView
+                user={user}
+                requests={requests}
+                activeTrackingCode={activeTrackingCode}
+                savedTrackingCodes={savedTrackingCodes}
+                onSelectTrackingCode={openTrackingView}
+                onOpenRequest={() => setRequestOpen(true)}
+                onUpdateRequest={handleRequestUpdated}
+                onNotice={setNotice}
+              />
+            )}
+          </motion.div>
+        </AnimatePresence>
       </main>
+
+      <footer className="footer">
+        <div className="footer-helpline">
+          <PhoneCall size={13} />
+          <span>Emergency Helpline: <strong>108</strong> / <strong>112</strong></span>
+        </div>
+
+        <nav className="footer-links" aria-label="Footer navigation">
+          <button type="button" onClick={() => navigateTo("Emergency Portal")}>Emergency Portal</button>
+          <button type="button" onClick={() => navigateTo("Live Map")}>Live Map</button>
+          <button type="button" onClick={openHospitalPortal}>Hospital Partner Portal</button>
+          <button type="button" onClick={() => setPrivacyOpen(true)}>Privacy Policy</button>
+        </nav>
+
+        <div className="footer-meta">
+          <span
+            className="footer-status"
+            onDoubleClick={() => {
+              setGateError("");
+              setGateKey("");
+              setGateOpen(true);
+            }}
+          >
+            <i className={`status-dot ${live && isOnline ? "" : "offline"}`} />
+            {live && isOnline ? "Network Online" : "Offline"}
+          </span>
+          <span>© 2026 LifeFlow v2.1</span>
+        </div>
+      </footer>
+
+      <AnimatePresence>
+        {connToast && (
+          <motion.div
+            className={`conn-toast ${connToast.tone}`}
+            initial={{ opacity: 0, y: 20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 20 }}
+            role="status"
+          >
+            {connToast.tone === "offline" ? <WifiOff size={16} /> : <Wifi size={16} />}
+            <span>{connToast.text}</span>
+            <button type="button" onClick={() => setConnToast(null)} aria-label="Close connection status">
+              <X size={14} />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AuthModal
+        open={authModal.open}
+        initialMode={authModal.mode}
+        defaultRole={authModal.defaultRole}
+        onClose={() => setAuthModal((m) => ({ ...m, open: false }))}
+        onSuccess={handleAuthSuccess}
+        onOpenHospitalPortal={openHospitalPortal}
+        onNotice={setNotice}
+      />
+
+      <RequestModal
+        open={requestOpen}
+        user={user}
+        hospitals={hospitals}
+        onClose={() => setRequestOpen(false)}
+        onCreated={handleRequestCreated}
+      />
+
+      <ProfileModal
+        open={profileOpen}
+        user={user}
+        onClose={() => setProfileOpen(false)}
+        onUpdated={setUser}
+        onNotice={setNotice}
+      />
+
+      <ModalDialog
+        open={gateOpen}
+        onClose={() => setGateOpen(false)}
+        title="Security Access Verification"
+        eyebrow="RESTRICTED GATEWAY"
+      >
+        <form className="modal-form" onSubmit={verifyAdminGate}>
+          {gateError && <div className="form-alert error" role="alert">{gateError}</div>}
+          <p className="subheading">
+            Enter the administrator security passkey to unlock the Admin Governance Login portal.
+          </p>
+          <label>
+            Security passkey *
+            <input
+              type="password"
+              required
+              autofocus
+              value={gateKey}
+              onChange={(e) => setGateKey(e.target.value)}
+              placeholder="Enter security passkey"
+            />
+          </label>
+          <button type="submit" className="btn-primary full-btn" disabled={gateLoading}>
+            {gateLoading ? <Loader2 size={15} className="spin" /> : <KeyRound size={15} />}
+            {gateLoading ? "Verifying..." : "Verify & Open Admin Portal"}
+          </button>
+        </form>
+      </ModalDialog>
+
+      <ModalDialog
+        open={privacyOpen}
+        onClose={() => setPrivacyOpen(false)}
+        title="Privacy & Medical Data Policy"
+        eyebrow="LIFEFLOW TRUST & SAFETY"
+      >
+        <div className="modal-form">
+          <p className="subheading">
+            1. Donor phone numbers are masked (e.g., 98XXXXXX21) for guests and seekers until a donor explicitly pledges to a request.
+          </p>
+          <p className="subheading">
+            2. Live Map donor pins use approximate city/neighborhood coordinates only — exact home addresses are never exposed on public maps.
+          </p>
+          <p className="subheading">
+            3. Donor medical history and screening vitals are restricted strictly to the donor and the verifying hospital during check-in.
+          </p>
+          <button type="button" className="btn-primary full-btn" onClick={() => setPrivacyOpen(false)}>
+            Understood
+          </button>
+        </div>
+      </ModalDialog>
+
+      {logoutConfirmModal}
     </div>
-
-    <AnimatePresence>{authOpen && <Modal title={authMode==="login"?"Welcome back":"Join the LifeFlow network"} close={()=>setAuthOpen(false)}><form onSubmit={submitAuth} className="modal-form">{authMode==="register"&&<><label>Full name<input required minLength="2" value={auth.name} onChange={e=>setAuth({...auth,name:e.target.value})} placeholder="Your full name"/></label><label>Account type<select value={auth.role} onChange={e=>{setAuth({...auth,role:e.target.value});setRole(e.target.value)}}><option value="donor">Donor</option><option value="seeker">Recipient / seeker</option><option value="hospital">Hospital / blood bank</option></select></label><label>Blood group<select value={auth.bloodGroup} onChange={e=>setAuth({...auth,bloodGroup:e.target.value})}>{groups.map(g=><option key={g}>{g}</option>)}</select></label></>}<label>Email address<input type="email" required value={auth.email} onChange={e=>setAuth({...auth,email:e.target.value})} placeholder="you@example.com"/></label><label>Password<input type="password" minLength={10} required value={auth.password} onChange={e=>setAuth({...auth,password:e.target.value})} placeholder="At least 10 characters"/></label><button className="btn-primary full-btn" type="submit">{authMode==="login"?"Sign in securely":"Create account"} <ArrowUpRight size={16}/></button><p className="form-switch">{authMode==="login"?"New to LifeFlow?":"Already registered?"} <button type="button" onClick={()=>setAuthMode(authMode==="login"?"register":"login")}>{authMode==="login"?"Create account":"Sign in"}</button></p><p className="disclaimer">Demo authentication does not yet include email OTP, phone OTP, or refresh-token rotation.</p></form></Modal>}</AnimatePresence>
-    <AnimatePresence>{requestOpen && <Modal title="Create a blood request" close={()=>setRequestOpen(false)}><form className="modal-form" onSubmit={submitRequest}><label>Patient name<input required minLength="2" value={requestForm.patientName} onChange={e=>setRequestForm({...requestForm,patientName:e.target.value})}/></label><div className="form-two"><label>Blood group<select value={requestForm.bloodGroup} onChange={e=>setRequestForm({...requestForm,bloodGroup:e.target.value})}>{groups.map(g=><option key={g}>{g}</option>)}</select></label><label>Units<input type="number" min="1" max="20" required value={requestForm.units} onChange={e=>setRequestForm({...requestForm,units:e.target.value})}/></label></div><label>Urgency<select value={requestForm.urgency} onChange={e=>setRequestForm({...requestForm,urgency:e.target.value})}><option value="normal">Normal</option><option value="urgent">Urgent</option><option value="critical">Critical emergency</option></select></label><label>Hospital name<input required value={requestForm.hospitalName} onChange={e=>setRequestForm({...requestForm,hospitalName:e.target.value})}/></label><label>Hospital address<input required value={requestForm.address} onChange={e=>setRequestForm({...requestForm,address:e.target.value})}/></label><button className="btn-primary full-btn" type="submit"><HeartPulse size={16}/> Submit request</button><p className="disclaimer">Critical broadcasts notify verified compatible donors connected to the service. Do not rely on this app as the only emergency channel.</p></form></Modal>}</AnimatePresence>
-  </div>;
+  );
 }
 
-function Metric({icon:Icon,label,value,delta,foot,tone}) {
- return <motion.div className="metric-card" whileHover={{y:-4,transition:{duration:.18}}}><div className={`metric-icon ${tone}`}><Icon size={19}/></div><span className="metric-label">{label}</span><strong className="metric-value">{value}</strong><div className="metric-bottom"><span className="metric-delta">{delta}</span><span>{foot}</span></div><div className={`metric-glow ${tone}`}/></motion.div>;
-}
-function Modal({title,close,children}) {
- return <motion.div className="modal-backdrop" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onMouseDown={e=>e.target===e.currentTarget&&close()}><motion.div className="modal" initial={{opacity:0,y:18,scale:.98}} animate={{opacity:1,y:0,scale:1}} exit={{opacity:0,y:12}} transition={{duration:.2}}><div className="modal-head"><div><span className="eyebrow">LIFEFLOW SECURE WORKSPACE</span><h2>{title}</h2></div><button className="icon-btn" onClick={close}><X size={19}/></button></div>{children}</motion.div></motion.div>;
-}
-function AdminUsers({setNotice}) {
- const [users,setUsers] = useState([]);
- const [loading,setLoading] = useState(false);
- useEffect(()=>{setLoading(true);api("/admin/users").then(r=>setUsers(r.users||[])).catch(e=>setNotice(e.message)).finally(()=>setLoading(false));},[]);
- async function update(id,body) {
-   try { const r=await api(`/admin/users/${id}`,{method:"PATCH",body:JSON.stringify(body)});setUsers(old=>old.map(u=>u._id===id?r.user:u));setNotice("User record updated."); }
-   catch(e){setNotice(e.message);}
- }
- return <section className="panel"><div className="panel-head"><div><h3>User management</h3><p>Admin-only controls for verification, role and suspension.</p></div><span className="date-chip">{users.length} users loaded</span></div>{loading?<div className="empty-state">Loading users…</div>:users.length===0?<div className="empty-state"><span><ShieldCheck size={24}/></span><strong>Admin session required</strong><p>Sign in using an authorized administrator account to manage platform users.</p></div>:users.map(u=><div className="user-row" key={u._id}><span className="avatar">{u.name?.[0]?.toUpperCase()}</span><div className="request-info"><strong>{u.name}</strong><p>{u.email} · {u.role}</p></div><button className="small-action" onClick={()=>update(u._id,{verified:!u.verified})}>{u.verified?"Unverify":"Verify"}</button><button className="small-action danger" onClick={()=>update(u._id,{suspended:!u.suspended})}>{u.suspended?"Restore":"Suspend"}</button></div>)}</section>;
-}
 export default App;
