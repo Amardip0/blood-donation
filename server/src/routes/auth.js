@@ -181,6 +181,44 @@ router.get("/me", requireAuth, (req, res) => {
   res.json({ user: serializeUser(req.user) });
 });
 
+// Silent session check for initial app boot (returns 200 { user: null } for guests without 401 console noise)
+router.get("/session", asyncHandler(async (req, res) => {
+  const token =
+    req.cookies?.lf_admin_access ||
+    req.cookies?.lf_hospital_access ||
+    req.cookies?.lf_access ||
+    (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice(7).trim() : null);
+
+  if (token) {
+    try {
+      const payload = jwt.verify(token, process.env.JWT_ACCESS_SECRET);
+      const user = await User.findById(payload.sub);
+      if (user && !user.suspended && !(user.role === "hospital" && user.hospitalApprovalStatus !== "approved")) {
+        return res.json({ user: serializeUser(user) });
+      }
+    } catch {
+      // Fall through to refresh check
+    }
+  }
+
+  const refreshToken = req.cookies?.lf_refresh;
+  if (refreshToken) {
+    try {
+      const payload = jwt.verify(refreshToken, getRefreshSecret());
+      const user = await User.findById(payload.sub);
+      if (user && !user.suspended && user.role !== "admin" && user.role !== "hospital" && (user.refreshTokenVersion || 0) === (payload.ver || 0)) {
+        const accessToken = setSessionCookies(res, user);
+        return res.json({ user: serializeUser(user), accessToken });
+      }
+    } catch {
+      res.clearCookie("lf_access", clearCookieOptions);
+      res.clearCookie("lf_refresh", clearCookieOptions);
+    }
+  }
+
+  return res.json({ user: null });
+}));
+
 router.patch("/profile", requireAuth, [
   body("name").optional().trim().custom((v, { req }) => req.user?.role === "hospital" ? v.length >= 2 && v.length <= 100 : isValidPersonName(v)).withMessage("Name must contain letters only (no numbers or special characters, 2–100 chars)"),
   body("phone").optional({ checkFalsy: true }).trim().custom((v) => isValidMobile10(v)).withMessage("Mobile number must be exactly 10 digits (starting with 6–9)"),

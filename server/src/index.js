@@ -98,12 +98,21 @@ app.use((req, _res, next) => {
 });
 app.use("/api", rateLimit({ windowMs: 15 * 60 * 1000, limit: 400, standardHeaders: true, legacyHeaders: false }));
 
-app.get("/api/health", (_req, res) => {
+app.get("/api/health", async (_req, res) => {
   const readyState = mongoose.connection.readyState;
-  res.json({
-    status: "ok",
+  let dbConnected = false;
+  if (readyState === 1 && mongoose.connection.db) {
+    try {
+      await mongoose.connection.db.admin().ping();
+      dbConnected = true;
+    } catch {
+      dbConnected = false;
+    }
+  }
+  res.status(dbConnected ? 200 : 503).json({
+    status: dbConnected ? "ok" : "degraded",
     service: "LifeFlow API",
-    db: readyState === 1 ? "connected" : "disconnected",
+    db: dbConnected ? "connected" : "disconnected",
     timestamp: new Date().toISOString()
   });
 });

@@ -323,11 +323,14 @@ function App() {
 
   useEffect(() => {
     let active = true;
-    api("/auth/me", {
-      skipRefresh: isAdminPortalPath() || isHospitalPortalPath(),
-    })
-      .then(({ user: me }) => {
+    api("/auth/session", { skipRefresh: true })
+      .then(({ user: me, accessToken }) => {
         if (!active) return;
+        if (accessToken) setAccessToken(accessToken);
+        if (!me) {
+          loadNetworkData(null);
+          return;
+        }
         setUser(me);
         if (
           (me.role === "admin" && isAdminPortalPath()) ||
