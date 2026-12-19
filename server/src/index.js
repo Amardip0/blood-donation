@@ -42,10 +42,21 @@ function sanitizeValue(val) {
   return clean;
 }
 
-const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:5173")
-  .split(",")
-  .map((s) => s.trim().replace(/\/+$/, ""))
-  .filter(Boolean);
+const DEFAULT_FRONTEND_ORIGINS = [
+  "https://adlifeflow.vercel.app",
+  "https://raktlink.vercel.app",
+  "https://sangulink.vercel.app"
+];
+
+const allowedOrigins = Array.from(
+  new Set([
+    ...(process.env.CLIENT_URL || "http://localhost:5173")
+      .split(",")
+      .map((s) => s.trim().replace(/\/+$/, ""))
+      .filter(Boolean),
+    ...DEFAULT_FRONTEND_ORIGINS
+  ])
+);
 
 if (process.env.NODE_ENV !== "production") {
   for (const devOrigin of ["http://localhost:5173", "http://127.0.0.1:5173"]) {
