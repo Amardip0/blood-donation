@@ -26,7 +26,21 @@ import { seedDatabase } from "./seed.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
+app.disable("x-powered-by");
 app.set("trust proxy", 1);
+
+function sanitizeValue(val) {
+  if (Array.isArray(val)) return val.map(sanitizeValue);
+  if (!val || typeof val !== "object") return val;
+  const clean = {};
+  for (const [key, v] of Object.entries(val)) {
+    if (key.startsWith("$") || key.includes(".") || key === "__proto__" || key === "constructor" || key === "prototype") {
+      continue;
+    }
+    clean[key] = sanitizeValue(v);
+  }
+  return clean;
+}
 
 const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:5173")
   .split(",")
@@ -65,12 +79,23 @@ app.use((_req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("X-Permitted-Cross-Domain-Policies", "none");
+  res.setHeader("Permissions-Policy", "geolocation=(self), camera=(), microphone=()");
+  if (process.env.NODE_ENV === "production") {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
   next();
 });
 
 app.use(cors({ origin: corsOrigin, credentials: true }));
 app.use(express.json({ limit: "1mb" }));
 app.use(cookieParser());
+app.use((req, _res, next) => {
+  if (req.body && typeof req.body === "object") req.body = sanitizeValue(req.body);
+  if (req.query && typeof req.query === "object") req.query = sanitizeValue(req.query);
+  if (req.params && typeof req.params === "object") req.params = sanitizeValue(req.params);
+  next();
+});
 app.use("/api", rateLimit({ windowMs: 15 * 60 * 1000, limit: 400, standardHeaders: true, legacyHeaders: false }));
 
 app.get("/api/health", (_req, res) => {
@@ -122,6 +147,12 @@ io.on("connection", (socket) => {
 });
 
 const port = process.env.PORT || 5000;
+const jwtSecret = String(process.env.JWT_ACCESS_SECRET || "").trim();
+if (!jwtSecret || jwtSecret.startsWith("replace_with_") || jwtSecret.length < 16) {
+  console.error("FATAL: JWT_ACCESS_SECRET must be configured with at least 16 characters.");
+  process.exit(1);
+}
+
 connectDB()
   .then(async () => {
     if (process.env.AUTO_SEED === "true" && (await User.countDocuments()) === 0) {

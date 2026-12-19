@@ -32,7 +32,10 @@ const adminLoginLimiter = rateLimit({
 // Secret security gate endpoint triggered by double-click / Ctrl+Shift+A shortcut
 router.post("/verify-gate", adminLoginLimiter, (req, res) => {
   const supplied = String(req.body?.passkey || "");
-  const expected = process.env.ADMIN_PORTAL_KEY || "LifeFlow@Admin91";
+  const expected = process.env.ADMIN_PORTAL_KEY || (process.env.NODE_ENV === "production" ? "" : "LifeFlow@Admin91");
+  if (!expected) {
+    return res.status(503).json({ message: "Administrator portal passkey is not configured on this server." });
+  }
   const a = Buffer.from(supplied);
   const b = Buffer.from(expected);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
@@ -207,17 +210,28 @@ router.get("/users", asyncHandler(async (req, res) => {
 router.patch("/users/:id", asyncHandler(async (req, res) => {
   assertValidObjectId(req.params.id, "user ID");
   const allowed = {};
+  let revokeSessions = false;
   if (typeof req.body.suspended === "boolean") {
     if (String(req.params.id) === String(req.user._id) && req.body.suspended) {
       return res.status(400).json({ message: "You cannot suspend your own admin account." });
     }
     allowed.suspended = req.body.suspended;
+    if (req.body.suspended) revokeSessions = true;
   }
   if (typeof req.body.verified === "boolean") allowed.verified = req.body.verified;
-  if (["donor", "seeker", "hospital", "admin"].includes(req.body.role)) allowed.role = req.body.role;
+  if (["donor", "seeker", "hospital", "admin"].includes(req.body.role)) {
+    if (String(req.params.id) === String(req.user._id) && req.body.role !== "admin") {
+      return res.status(400).json({ message: "You cannot demote your own active admin account." });
+    }
+    allowed.role = req.body.role;
+    revokeSessions = true;
+  }
   if (!Object.keys(allowed).length) return res.status(400).json({ message: "No valid changes supplied" });
 
-  const user = await User.findByIdAndUpdate(req.params.id, allowed, { new: true })
+  const updateOp = revokeSessions
+    ? { $set: allowed, $inc: { refreshTokenVersion: 1 } }
+    : { $set: allowed };
+  const user = await User.findByIdAndUpdate(req.params.id, updateOp, { new: true })
     .select("-passwordHash -medicalHistory -donationRecords");
   if (!user) return res.status(404).json({ message: "User not found" });
   res.json({ user });
