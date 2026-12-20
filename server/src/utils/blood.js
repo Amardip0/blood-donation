@@ -148,3 +148,62 @@ export function maskPhone(phone) {
 export function normalizePhoneDigits(phone) {
   return String(phone || "").replace(/\D/g, "");
 }
+
+export function sanitizeText(value, maxLen = 300) {
+  return String(value || "")
+    .replace(/<[^>]*>/g, "")
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function sanitizeSearchQuery(value, maxLen = 100) {
+  return String(value || "")
+    .replace(/[\u0000-\u001F\u007F$<>]/g, "")
+    .trim()
+    .slice(0, maxLen);
+}
+
+const BLOCKED_UPLOAD_EXT_RX = /\.(php\d*|phtml|js|mjs|cjs|ts|sh|bash|zsh|bat|cmd|exe|dll|msi|ps1|py|pl|rb|svg|html|htm|xhtml|xml)$/i;
+const ALLOWED_UPLOAD_EXT_RX = /\.(png|jpe?g|webp)$/i;
+
+export function validateRequisitionSlipUpload(value, filename = "") {
+  if (!value) return { valid: true };
+  if (typeof value !== "string") {
+    return { valid: false, message: "Invalid requisition slip format." };
+  }
+
+  if (filename) {
+    const cleanName = String(filename).trim();
+    if (BLOCKED_UPLOAD_EXT_RX.test(cleanName) || !ALLOWED_UPLOAD_EXT_RX.test(cleanName)) {
+      return { valid: false, message: "Blocked file type. Only .png, .jpg, .jpeg, or .webp images are allowed." };
+    }
+  }
+
+  const match = value.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) {
+    return { valid: false, message: "Requisition slip must be a valid PNG, JPG, or WebP image (SVG/scripts blocked)." };
+  }
+
+  const declaredMime = match[1].toLowerCase();
+  const b64 = match[2];
+  if (b64.length > 900_000) {
+    return { valid: false, message: "Requisition slip image must be under 600 KB." };
+  }
+
+  const buf = Buffer.from(b64, "base64");
+  if (!buf.length || buf.length > 600 * 1024) {
+    return { valid: false, message: "Requisition slip image must be under 600 KB." };
+  }
+
+  const isPng = buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  const isJpg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isWebp = buf.length >= 12 && buf.slice(0, 4).toString("ascii") === "RIFF" && buf.slice(8, 12).toString("ascii") === "WEBP";
+
+  if ((declaredMime === "png" && !isPng) || ((declaredMime === "jpeg" || declaredMime === "jpg") && !isJpg) || (declaredMime === "webp" && !isWebp)) {
+    return { valid: false, message: "Uploaded file contents do not match its declared PNG/JPG/WebP image header." };
+  }
+
+  return { valid: true };
+}

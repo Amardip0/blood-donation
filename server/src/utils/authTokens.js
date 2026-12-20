@@ -21,22 +21,39 @@ export const clearCookieOptions = {
   path: "/"
 };
 
-export const getRefreshSecret = () => process.env.JWT_REFRESH_SECRET || process.env.JWT_ACCESS_SECRET;
+export const getRefreshSecret = () => {
+  const secret = String(process.env.JWT_REFRESH_SECRET || "").trim();
+  if (secret) return secret;
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("JWT_REFRESH_SECRET is required in production");
+  }
+  return process.env.JWT_ACCESS_SECRET;
+};
 
 export const issueAccess = (user) =>
-  jwt.sign({ sub: user.id, role: user.role, tokenType: "user" }, process.env.JWT_ACCESS_SECRET, { expiresIn: "15m" });
+  jwt.sign(
+    { sub: user.id, role: user.role, tokenType: user.role === "admin" ? "admin" : user.role === "hospital" ? "hospital" : "user" },
+    process.env.JWT_ACCESS_SECRET,
+    { algorithm: "HS256", expiresIn: "15m" }
+  );
 
 export const issueHospitalAccess = (user) =>
-  jwt.sign({ sub: user.id, role: "hospital", tokenType: "hospital" }, process.env.JWT_ACCESS_SECRET, { expiresIn: "2h" });
+  jwt.sign({ sub: user.id, role: "hospital", tokenType: "hospital" }, process.env.JWT_ACCESS_SECRET, {
+    algorithm: "HS256",
+    expiresIn: "2h"
+  });
 
 export const issueAdminAccess = (user) =>
-  jwt.sign({ sub: user.id, role: "admin", tokenType: "admin" }, process.env.JWT_ACCESS_SECRET, { expiresIn: "30m" });
+  jwt.sign({ sub: user.id, role: "admin", tokenType: "admin" }, process.env.JWT_ACCESS_SECRET, {
+    algorithm: "HS256",
+    expiresIn: "30m"
+  });
 
 export const issueRefresh = (user) =>
   jwt.sign(
     { sub: user.id, ver: user.refreshTokenVersion || 0 },
     getRefreshSecret(),
-    { expiresIn: "7d" }
+    { algorithm: "HS256", expiresIn: "7d" }
   );
 
 export function serializeUser(user) {

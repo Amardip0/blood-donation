@@ -50,12 +50,13 @@ export async function sendOtpEmail({ to, otp, purpose }) {
   }
   const transporter = createTransporter();
   const isReset = purpose === "password_reset";
+  const safeOtp = escapeHtml(otp);
   await transporter.sendMail({
     from: process.env.MAIL_FROM || process.env.SMTP_USER,
     to,
-    subject: isReset ? "LifeFlow password reset code" : "Verify your LifeFlow email",
-    text: `Your LifeFlow ${isReset ? "password reset" : "email verification"} code is ${otp}. It expires in 5 minutes. If you did not request this, ignore this email.`,
-    html: `<div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:28px;border:1px solid #e2e8f0;border-radius:16px"><h2 style="color:#790B13">LifeFlow</h2><p>Your ${isReset ? "password reset" : "email verification"} code is:</p><div style="font-size:32px;letter-spacing:8px;font-weight:bold;padding:18px;background:#FFF7EC;border-radius:10px;text-align:center;color:#790B13">${otp}</div><p>This code expires in <b>5 minutes</b>. If you did not request it, ignore this email.</p></div>`
+    subject: isReset ? "LifeFlow password reset token" : "Verify your LifeFlow email",
+    text: `Your one-time LifeFlow ${isReset ? "password reset" : "email verification"} security token is:\n\n${otp}\n\nIt expires in 5 minutes and can only be used once. If you did not request this, ignore this email.`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:28px;border:1px solid #e2e8f0;border-radius:16px"><h2 style="color:#790B13">LifeFlow Security</h2><p>Your one-time ${isReset ? "password reset" : "email verification"} token is:</p><div style="font-family:monospace;font-size:13px;word-break:break-all;font-weight:bold;padding:14px;background:#FFF7EC;border:1px solid #e2c5a8;border-radius:10px;text-align:center;color:#790B13">${safeOtp}</div><p style="margin-top:14px">This token expires in <b>5 minutes</b> and is deleted immediately after one use.</p></div>`
   });
 }
 

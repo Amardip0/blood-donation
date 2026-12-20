@@ -34,7 +34,13 @@ function sanitizeValue(val) {
   if (!val || typeof val !== "object") return val;
   const clean = {};
   for (const [key, v] of Object.entries(val)) {
-    if (key.startsWith("$") || key.includes(".") || key === "__proto__" || key === "constructor" || key === "prototype") {
+    if (
+      key.startsWith("$") ||
+      key.includes(".") ||
+      key === "__proto__" ||
+      key === "constructor" ||
+      key === "prototype"
+    ) {
       continue;
     }
     clean[key] = sanitizeValue(v);
@@ -45,7 +51,8 @@ function sanitizeValue(val) {
 const DEFAULT_FRONTEND_ORIGINS = [
   "https://adlifeflow.vercel.app",
   "https://raktlink.vercel.app",
-  "https://sangulink.vercel.app"
+  "https://sangulink.vercel.app",
+  "https://lifeflow.amardip.me",
 ];
 
 const allowedOrigins = Array.from(
@@ -54,8 +61,8 @@ const allowedOrigins = Array.from(
       .split(",")
       .map((s) => s.trim().replace(/\/+$/, ""))
       .filter(Boolean),
-    ...DEFAULT_FRONTEND_ORIGINS
-  ])
+    ...DEFAULT_FRONTEND_ORIGINS,
+  ]),
 );
 
 if (process.env.NODE_ENV !== "production") {
@@ -67,7 +74,9 @@ if (process.env.NODE_ENV !== "production") {
 function matchesAllowedOrigin(origin, pattern) {
   if (pattern === "*" || origin === pattern) return true;
   if (!pattern.includes("*")) return false;
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^.]+");
+  const escaped = pattern
+    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, "[^.]+");
   return new RegExp(`^${escaped}$`, "i").test(origin);
 }
 
@@ -82,7 +91,7 @@ function corsOrigin(origin, callback) {
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: corsOrigin, credentials: true }
+  cors: { origin: corsOrigin, credentials: true },
 });
 app.set("io", io);
 
@@ -91,9 +100,15 @@ app.use((_req, res, next) => {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("X-Permitted-Cross-Domain-Policies", "none");
-  res.setHeader("Permissions-Policy", "geolocation=(self), camera=(), microphone=()");
+  res.setHeader(
+    "Permissions-Policy",
+    "geolocation=(self), camera=(), microphone=()",
+  );
   if (process.env.NODE_ENV === "production") {
-    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    res.setHeader(
+      "Strict-Transport-Security",
+      "max-age=31536000; includeSubDomains",
+    );
   }
   next();
 });
@@ -102,12 +117,23 @@ app.use(cors({ origin: corsOrigin, credentials: true }));
 app.use(express.json({ limit: "1mb" }));
 app.use(cookieParser());
 app.use((req, _res, next) => {
-  if (req.body && typeof req.body === "object") req.body = sanitizeValue(req.body);
-  if (req.query && typeof req.query === "object") req.query = sanitizeValue(req.query);
-  if (req.params && typeof req.params === "object") req.params = sanitizeValue(req.params);
+  if (req.body && typeof req.body === "object")
+    req.body = sanitizeValue(req.body);
+  if (req.query && typeof req.query === "object")
+    req.query = sanitizeValue(req.query);
+  if (req.params && typeof req.params === "object")
+    req.params = sanitizeValue(req.params);
   next();
 });
-app.use("/api", rateLimit({ windowMs: 15 * 60 * 1000, limit: 400, standardHeaders: true, legacyHeaders: false }));
+app.use(
+  "/api",
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 400,
+    standardHeaders: true,
+    legacyHeaders: false,
+  }),
+);
 
 app.get("/api/health", async (_req, res) => {
   const readyState = mongoose.connection.readyState;
@@ -124,7 +150,7 @@ app.get("/api/health", async (_req, res) => {
     status: dbConnected ? "ok" : "degraded",
     service: "LifeFlow API",
     db: dbConnected ? "connected" : "disconnected",
-    timestamp: new Date().toISOString()
+    timestamp: new Date().toISOString(),
   });
 });
 
@@ -147,7 +173,11 @@ app.use("/api", (_req, res) => {
 // Optional single-service static hosting when client/dist is built
 const clientDist = path.resolve(__dirname, "../../client/dist");
 const clientIndex = path.join(clientDist, "index.html");
-if ((process.env.SERVE_CLIENT === "true" || process.env.NODE_ENV === "production") && fs.existsSync(clientIndex)) {
+if (
+  (process.env.SERVE_CLIENT === "true" ||
+    process.env.NODE_ENV === "production") &&
+  fs.existsSync(clientIndex)
+) {
   app.use(express.static(clientDist));
   app.get("*", (_req, res) => {
     res.sendFile(clientIndex);
@@ -158,7 +188,7 @@ app.use((err, _req, res, _next) => {
   const status = err.status || 500;
   if (status >= 500) console.error(err);
   res.status(status).json({
-    message: status >= 500 ? "Unexpected server error" : err.message
+    message: status >= 500 ? "Unexpected server error" : err.message,
   });
 });
 
@@ -168,14 +198,23 @@ io.on("connection", (socket) => {
 
 const port = process.env.PORT || 5000;
 const jwtSecret = String(process.env.JWT_ACCESS_SECRET || "").trim();
-if (!jwtSecret || jwtSecret.startsWith("replace_with_") || jwtSecret.length < 16) {
-  console.error("FATAL: JWT_ACCESS_SECRET must be configured with at least 16 characters.");
+if (
+  !jwtSecret ||
+  jwtSecret.startsWith("replace_with_") ||
+  jwtSecret.length < 16
+) {
+  console.error(
+    "FATAL: JWT_ACCESS_SECRET must be configured with at least 16 characters.",
+  );
   process.exit(1);
 }
 
 connectDB()
   .then(async () => {
-    if (process.env.AUTO_SEED === "true" && (await User.countDocuments()) === 0) {
+    if (
+      process.env.AUTO_SEED === "true" &&
+      (await User.countDocuments()) === 0
+    ) {
       await seedDatabase();
     }
     server.listen(port, () => console.log(`LifeFlow API listening on ${port}`));
