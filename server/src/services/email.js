@@ -1,39 +1,72 @@
 import nodemailer from "nodemailer";
 
+function cleanEnv(val) {
+  return String(val || "").trim().replace(/^["']|["']$/g, "");
+}
+
 function isPlaceholder(val) {
-  const s = String(val || "").trim().toLowerCase();
+  const s = cleanEnv(val).toLowerCase();
   return !s || s.includes("your_gmail") || s.includes("your_google_app_password") || s.includes("replace_with");
 }
 
 export function isSmtpConfigured() {
+  if (cleanEnv(process.env.BREVO_API_KEY) || cleanEnv(process.env.RESEND_API_KEY)) return true;
   return Boolean(
-    process.env.SMTP_HOST &&
+    cleanEnv(process.env.SMTP_HOST) &&
     !isPlaceholder(process.env.SMTP_USER) &&
     !isPlaceholder(process.env.SMTP_PASS)
   );
 }
 
 export function getSmtpStatus() {
+  const brevoKey = cleanEnv(process.env.BREVO_API_KEY);
+  const resendKey = cleanEnv(process.env.RESEND_API_KEY);
   const configured = isSmtpConfigured();
-  const user = process.env.SMTP_USER || "";
+  const user = cleanEnv(process.env.SMTP_USER);
   const maskedUser = user.includes("@")
     ? `${user.slice(0, 2)}***@${user.split("@")[1]}`
     : "";
   return {
     configured,
-    host: configured ? process.env.SMTP_HOST : "",
-    port: configured ? Number(process.env.SMTP_PORT || 587) : null,
-    from: configured ? (process.env.MAIL_FROM || maskedUser) : ""
+    transport: brevoKey ? "brevo-https" : resendKey ? "resend-https" : "smtp",
+    host: configured ? (brevoKey ? "api.brevo.com" : resendKey ? "api.resend.com" : cleanEnv(process.env.SMTP_HOST)) : "",
+    port: configured ? (brevoKey || resendKey ? 443 : Number(process.env.SMTP_PORT || 587)) : null,
+    from: configured ? (cleanEnv(process.env.MAIL_FROM) || maskedUser) : ""
   };
 }
 
 function createTransporter() {
+  const host = cleanEnv(process.env.SMTP_HOST);
+  const user = cleanEnv(process.env.SMTP_USER);
+  const pass = cleanEnv(process.env.SMTP_PASS).replace(/\s+/g, "");
   return nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
+    host,
     port: Number(process.env.SMTP_PORT || 587),
     secure: String(process.env.SMTP_SECURE || "false") === "true",
-    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+    auth: { user, pass },
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 10000
   });
+}
+
+export async function verifySmtpConnection() {
+  if (!isSmtpConfigured()) {
+    return { ok: false, code: "NOT_CONFIGURED", message: "Email credentials not configured." };
+  }
+  if (cleanEnv(process.env.BREVO_API_KEY)) {
+    return { ok: true, code: "BREVO_HTTPS", message: "Brevo HTTPS API key configured (port 443)." };
+  }
+  if (cleanEnv(process.env.RESEND_API_KEY)) {
+    return { ok: true, code: "RESEND_HTTPS", message: "Resend HTTPS API key configured (port 443)." };
+  }
+  const transporter = createTransporter();
+  try {
+    await transporter.verify();
+    return { ok: true, code: "OK", message: `Connected to ${cleanEnv(process.env.SMTP_HOST)}:${Number(process.env.SMTP_PORT || 587)}` };
+  } catch (err) {
+    return { ok: false, code: err.code || "SMTP_ERROR", message: err.message };
+  }
 }
 
 function escapeHtml(text) {
@@ -44,15 +77,51 @@ function escapeHtml(text) {
     .replace(/"/g, "&quot;");
 }
 
+async function sendRawEmail({ to, toName = "", subject, text, html, transporter = null }) {
+  const brevoKey = cleanEnv(process.env.BREVO_API_KEY);
+  const resendKey = cleanEnv(process.env.RESEND_API_KEY);
+  const from = cleanEnv(process.env.MAIL_FROM) || cleanEnv(process.env.SMTP_USER) || "LifeFlow <no-reply@lifeflow.app>";
+
+  if (brevoKey) {
+    const fromEmailMatch = from.match(/<([^>]+)>/);
+    const senderEmail = fromEmailMatch ? fromEmailMatch[1] : (cleanEnv(process.env.SMTP_USER) || from);
+    const senderDisplay = from.replace(/<[^>]+>/, "").trim() || "LifeFlow Blood Network";
+    const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "api-key": brevoKey },
+      body: JSON.stringify({
+        sender: { name: senderDisplay, email: senderEmail },
+        to: [{ email: to, name: toName || to }],
+        subject,
+        htmlContent: html,
+        textContent: text
+      })
+    });
+    if (!r.ok) throw new Error(`Brevo ${r.status}: ${await r.text()}`);
+    return;
+  }
+
+  if (resendKey) {
+    const r = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${resendKey}` },
+      body: JSON.stringify({ from, to: [to], subject, html, text })
+    });
+    if (!r.ok) throw new Error(`Resend ${r.status}: ${await r.text()}`);
+    return;
+  }
+
+  const smtp = transporter || createTransporter();
+  await smtp.sendMail({ from, to, subject, text, html });
+}
+
 export async function sendOtpEmail({ to, otp, purpose }) {
   if (!isSmtpConfigured()) {
     throw new Error("Email delivery is not configured. Set SMTP_HOST, SMTP_USER and SMTP_PASS.");
   }
-  const transporter = createTransporter();
   const isReset = purpose === "password_reset";
   const safeOtp = escapeHtml(otp);
-  await transporter.sendMail({
-    from: process.env.MAIL_FROM || process.env.SMTP_USER,
+  await sendRawEmail({
     to,
     subject: isReset ? "LifeFlow password reset token" : "Verify your LifeFlow email",
     text: `Your one-time LifeFlow ${isReset ? "password reset" : "email verification"} security token is:\n\n${otp}\n\nIt expires in 5 minutes and can only be used once. If you did not request this, ignore this email.`,
@@ -108,8 +177,11 @@ export async function sendNotificationEmails({
     };
   }
 
-  const transporter = createTransporter();
-  const from = process.env.MAIL_FROM || process.env.SMTP_USER;
+  const transporter = (!cleanEnv(process.env.BREVO_API_KEY) && !cleanEnv(process.env.RESEND_API_KEY))
+    ? createTransporter()
+    : null;
+  const mailSubject = subject || `[LifeFlow ${severity.toUpperCase()}] ${title}`;
+  const mailText = `${title}\nFrom: ${senderName} (${senderRole})\n\n${message}\n\n${metaLine || ""}`;
   const severityBadgeColor =
     severity === "critical" ? "#D71927" : severity === "warning" ? "#D97706" : severity === "success" ? "#10B981" : "#0284C7";
 
@@ -130,23 +202,30 @@ export async function sendNotificationEmails({
 
   let sentCount = 0;
   let failedCount = 0;
+  let lastError = "";
   const BATCH_SIZE = 15;
   for (let i = 0; i < realRecipients.length; i += BATCH_SIZE) {
     const batch = realRecipients.slice(i, i + BATCH_SIZE);
     const results = await Promise.allSettled(
       batch.map((recipient) =>
-        transporter.sendMail({
-          from,
+        sendRawEmail({
           to: recipient.email,
-          subject: subject || `[LifeFlow ${severity.toUpperCase()}] ${title}`,
-          text: `${title}\nFrom: ${senderName} (${senderRole})\n\n${message}\n\n${metaLine || ""}`,
-          html
+          toName: recipient.name || recipient.hospitalName || "",
+          subject: mailSubject,
+          text: mailText,
+          html,
+          transporter
         })
       )
     );
     for (const r of results) {
-      if (r.status === "fulfilled") sentCount += 1;
-      else failedCount += 1;
+      if (r.status === "fulfilled") {
+        sentCount += 1;
+      } else {
+        failedCount += 1;
+        lastError = r.reason?.code || r.reason?.message || "Email delivery failed";
+        console.error("Email delivery failed:", r.reason?.code, r.reason?.message);
+      }
     }
   }
 
@@ -155,6 +234,6 @@ export async function sendNotificationEmails({
     configured: true,
     sentCount,
     failedCount,
-    note: `SMTP emailed ${sentCount} recipient(s)${failedCount ? `, ${failedCount} failed` : ""}${demoSkippedCount ? ` (${demoSkippedCount} demo @lifeflow.org skipped)` : ""}.`
+    note: `Email delivered: ${sentCount}${failedCount ? `, ${failedCount} failed (${lastError})` : ""}${demoSkippedCount ? ` (${demoSkippedCount} demo @lifeflow.org skipped)` : ""}.`
   };
 }

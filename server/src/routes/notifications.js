@@ -5,7 +5,7 @@ import User from "../models/User.js";
 import { allowRoles, requireAuth } from "../middleware/auth.js";
 import { asyncHandler, assertValidObjectId } from "../utils/asyncHandler.js";
 import { BLOOD_GROUPS, canDonateTo, evaluateDonorEligibility } from "../utils/blood.js";
-import { getSmtpStatus, sendNotificationEmails } from "../services/email.js";
+import { getSmtpStatus, sendNotificationEmails, verifySmtpConnection } from "../services/email.js";
 
 const router = Router();
 const escapeRx = (v) => String(v || "").trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -208,6 +208,11 @@ router.use(requireAuth);
 router.get("/status", (req, res) => {
   res.json({ smtp: getSmtpStatus() });
 });
+
+router.get("/verify-smtp", allowRoles("admin", "hospital"), asyncHandler(async (_req, res) => {
+  const result = await verifySmtpConnection();
+  res.status(result.ok ? 200 : 502).json(result);
+}));
 
 router.get("/hospitals-list", allowRoles("admin"), asyncHandler(async (_req, res) => {
   const hospitals = await User.find({
