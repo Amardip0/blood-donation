@@ -18,7 +18,7 @@ services:
       - key: MONGO_URI
         sync: false
       - key: CLIENT_URL
-        sync: false
+        value: https://adlifeflow.vercel.app,https://raktlink.vercel.app,https://sangulink.vercel.app,https://lifeflow.amardip.me
       - key: JWT_ACCESS_SECRET
         generateValue: true
       - key: JWT_REFRESH_SECRET

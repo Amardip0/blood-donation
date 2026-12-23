@@ -45,18 +45,29 @@ export default function RequestModal({ open, user, hospitals = [], onClose, onCr
   function handleSlipFile(e) {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!/\.(png|jpe?g|webp)$/i.test(file.name || "")) {
+      setError("Blocked file extension. Only .png, .jpg, .jpeg, or .webp images are allowed.");
+      e.target.value = "";
+      return;
+    }
     if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
       setError("Please upload a PNG, JPG, or WebP image for the requisition slip.");
+      e.target.value = "";
       return;
     }
     if (file.size > 600 * 1024) {
       setError("Requisition slip image must be under 600 KB.");
+      e.target.value = "";
       return;
     }
     const reader = new FileReader();
     reader.onload = () => {
       setError("");
-      setForm((f) => ({ ...f, requisitionSlip: String(reader.result || "") }));
+      setForm((f) => ({
+        ...f,
+        requisitionSlip: String(reader.result || ""),
+        requisitionSlipName: file.name || ""
+      }));
     };
     reader.readAsDataURL(file);
   }
@@ -85,6 +96,7 @@ export default function RequestModal({ open, user, hospitals = [], onClose, onCr
           ...form,
           patientName: form.patientName.trim(),
           contactPhone: extractMobile10(form.contactPhone),
+          requisitionSlipName: form.requisitionSlipName || "",
           units: unitsNum,
           unitsRequired: unitsNum
         })

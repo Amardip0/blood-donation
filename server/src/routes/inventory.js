@@ -81,8 +81,15 @@ router.put("/:bloodGroup", requireAuth, allowRoles("hospital", "admin"), [
   if (!errors.isEmpty()) return res.status(400).json({ message: errors.array()[0]?.msg || "Invalid units", errors: errors.array() });
   if (!BLOOD_GROUPS.includes(req.params.bloodGroup)) return res.status(400).json({ message: "Invalid blood group" });
 
+  if (req.user.role === "hospital" && req.user.hospitalApprovalStatus !== "approved") {
+    return res.status(403).json({ message: "Hospital partner must be approved before modifying stock" });
+  }
   const hospital = req.user.role === "admin" && req.body.hospitalId ? req.body.hospitalId : req.user._id;
   assertValidObjectId(hospital, "hospital ID");
+  if (req.user.role === "admin" && req.body.hospitalId) {
+    const exists = await User.exists({ _id: hospital, role: "hospital", suspended: false });
+    if (!exists) return res.status(404).json({ message: "Target hospital not found" });
+  }
 
   const item = await Inventory.findOneAndUpdate(
     { hospital, bloodGroup: req.params.bloodGroup },

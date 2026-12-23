@@ -6,6 +6,8 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import cors from "cors";
 import cookieParser from "cookie-parser";
+import helmet from "helmet";
+import mongoSanitize from "express-mongo-sanitize";
 import rateLimit from "express-rate-limit";
 import mongoose from "mongoose";
 import { Server } from "socket.io";
@@ -48,22 +50,12 @@ function sanitizeValue(val) {
   return clean;
 }
 
-const DEFAULT_FRONTEND_ORIGINS = [
-  "https://adlifeflow.vercel.app",
-  "https://raktlink.vercel.app",
-  "https://sangulink.vercel.app",
-  "https://lifeflow.amardip.me",
-];
+const rawClientUrls = (process.env.CLIENT_URL || (process.env.NODE_ENV === "production" ? "" : "http://localhost:5173"))
+  .split(",")
+  .map((s) => s.trim().replace(/\/+$/, ""))
+  .filter((s) => s && !s.includes("*"));
 
-const allowedOrigins = Array.from(
-  new Set([
-    ...(process.env.CLIENT_URL || "http://localhost:5173")
-      .split(",")
-      .map((s) => s.trim().replace(/\/+$/, ""))
-      .filter(Boolean),
-    ...DEFAULT_FRONTEND_ORIGINS,
-  ]),
-);
+const allowedOrigins = Array.from(new Set(rawClientUrls));
 
 if (process.env.NODE_ENV !== "production") {
   for (const devOrigin of ["http://localhost:5173", "http://127.0.0.1:5173"]) {
@@ -71,22 +63,15 @@ if (process.env.NODE_ENV !== "production") {
   }
 }
 
-function matchesAllowedOrigin(origin, pattern) {
-  if (pattern === "*" || origin === pattern) return true;
-  if (!pattern.includes("*")) return false;
-  const escaped = pattern
-    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, "[^.]+");
-  return new RegExp(`^${escaped}$`, "i").test(origin);
-}
-
 function corsOrigin(origin, callback) {
   if (!origin) return callback(null, true);
   const clean = origin.replace(/\/+$/, "");
-  if (allowedOrigins.some((pattern) => matchesAllowedOrigin(clean, pattern))) {
+  if (allowedOrigins.includes(clean)) {
     return callback(null, true);
   }
-  return callback(new Error(`CORS origin denied: ${origin}`));
+  const err = new Error(`CORS origin denied: ${origin}`);
+  err.status = 403;
+  return callback(err);
 }
 
 const server = http.createServer(app);
@@ -95,27 +80,35 @@ const io = new Server(server, {
 });
 app.set("io", io);
 
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+    referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+    frameguard: { action: "deny" },
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", "'unsafe-inline'"],
+        styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+        fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
+        imgSrc: ["'self'", "data:", "blob:", "https://*.tile.openstreetmap.org"],
+        connectSrc: ["'self'", "https:", "wss:", "ws:"],
+        objectSrc: ["'none'"],
+        frameAncestors: ["'none'"]
+      }
+    }
+  }),
+);
 app.use((_req, res, next) => {
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("X-Frame-Options", "DENY");
-  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("X-Permitted-Cross-Domain-Policies", "none");
-  res.setHeader(
-    "Permissions-Policy",
-    "geolocation=(self), camera=(), microphone=()",
-  );
-  if (process.env.NODE_ENV === "production") {
-    res.setHeader(
-      "Strict-Transport-Security",
-      "max-age=31536000; includeSubDomains",
-    );
-  }
+  res.setHeader("Permissions-Policy", "geolocation=(self), camera=(), microphone=()");
   next();
 });
 
 app.use(cors({ origin: corsOrigin, credentials: true }));
 app.use(express.json({ limit: "1mb" }));
 app.use(cookieParser());
+app.use(mongoSanitize({ replaceWith: "_" }));
 app.use((req, _res, next) => {
   if (req.body && typeof req.body === "object")
     req.body = sanitizeValue(req.body);
@@ -203,10 +196,27 @@ if (
   jwtSecret.startsWith("replace_with_") ||
   jwtSecret.length < 16
 ) {
-  console.error(
+  throw new Error(
     "FATAL: JWT_ACCESS_SECRET must be configured with at least 16 characters.",
   );
-  process.exit(1);
+}
+if (process.env.NODE_ENV === "production") {
+  const refreshSecret = String(process.env.JWT_REFRESH_SECRET || "").trim();
+  const adminKey = String(process.env.ADMIN_PORTAL_KEY || "").trim();
+  if (
+    !refreshSecret ||
+    refreshSecret.startsWith("replace_with_") ||
+    refreshSecret.length < 16
+  ) {
+    throw new Error(
+      "FATAL: JWT_REFRESH_SECRET must be configured in production.",
+    );
+  }
+  if (!adminKey || adminKey === "LifeFlow@Admin91" || adminKey.length < 10) {
+    throw new Error(
+      "FATAL: ADMIN_PORTAL_KEY must be set to a strong unique secret in production.",
+    );
+  }
 }
 
 connectDB()

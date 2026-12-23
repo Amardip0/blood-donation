@@ -9,7 +9,7 @@ import EmailOtp from "../models/EmailOtp.js";
 import { requireAuth } from "../middleware/auth.js";
 import { sendOtpEmail } from "../services/email.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
-import { BLOOD_GROUPS, evaluateDonorEligibility, extractMobile10, isValidMobile10, isValidPersonName, isValidPincode6 } from "../utils/blood.js";
+import { BLOOD_GROUPS, evaluateDonorEligibility, extractMobile10, isValidMobile10, isValidPersonName, isValidPincode6, sanitizeText } from "../utils/blood.js";
 import {
   clearCookieOptions,
   getCookieOptions,
@@ -41,22 +41,29 @@ function firstValidationError(req, res) {
   return true;
 }
 
-const hashOtp = (otp) => crypto.createHash("sha256").update(otp).digest("hex");
-const makeOtp = () => crypto.randomInt(100000, 1000000).toString();
+const hashOtp = (token) => crypto.createHash("sha256").update(String(token || "").trim()).digest("hex");
+const makeOtp = () => crypto.randomBytes(32).toString("hex");
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 40,
+  limit: 10,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { message: "Too many authentication attempts. Please try again shortly." }
+  message: { message: "Too many authentication attempts. Please try again in 15 minutes." }
+});
+
+const otpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Too many OTP / token attempts. Please wait 15 minutes." }
 });
 
 router.post("/register", authLimiter, [
   body("name").trim().custom((v) => isValidPersonName(v)).withMessage("Name must contain letters only (no numbers or special characters, 2–100 chars)"),
   body("email").isEmail().normalizeEmail().withMessage("Enter a valid email address"),
   body("password").isLength({ min: 10, max: 128 }).withMessage("Password must be at least 10 characters"),
-  body("role").optional().isIn(["donor", "seeker"]).withMessage("Public signup supports donor or seeker accounts only"),
   body("gender").optional().isIn(["male", "female", "other"]).withMessage("Invalid gender"),
   body("age").optional({ nullable: true, checkFalsy: true }).isInt({ min: 12, max: 100 }).withMessage("Age must be between 12 and 100 years"),
   body("bloodGroup").optional({ nullable: true }).isIn(BLOOD_GROUPS).withMessage("Select a valid blood group"),
@@ -67,15 +74,16 @@ router.post("/register", authLimiter, [
   body("taluka").optional({ checkFalsy: true }).trim().isLength({ max: 100 }),
   body("city").optional({ checkFalsy: true }).trim().isLength({ max: 100 }).withMessage("City is too long"),
   body("pincode").optional({ checkFalsy: true }).trim().custom((v) => isValidPincode6(v)).withMessage("Pincode must be a valid 6-digit postal code"),
-  body("hospitalName").optional({ checkFalsy: true }).trim().isLength({ max: 150 }).withMessage("Hospital name is too long"),
   body("weightKg").optional({ nullable: true, checkFalsy: true }).isFloat({ min: 30, max: 300 }).withMessage("Weight must be 30–300 kg")
 ], asyncHandler(async (req, res) => {
   if (firstValidationError(req, res)) return;
+
+  // Privilege escalation prevention: force public registration strictly to donor role
+  const role = "donor";
   const {
     name,
     email,
     password,
-    role = "donor",
     gender = "male",
     age,
     bloodGroup,
@@ -86,7 +94,6 @@ router.post("/register", authLimiter, [
     taluka = "",
     city = "",
     pincode = "",
-    hospitalName = "",
     weightKg
   } = req.body;
 
@@ -102,27 +109,29 @@ router.post("/register", authLimiter, [
     weightKg: weightKg ? Number(weightKg) : undefined,
     suspended: false
   };
-  const elig = role === "donor" ? evaluateDonorEligibility(candidatePayload) : { eligible: false };
+  const elig = evaluateDonorEligibility(candidatePayload);
 
   const user = await User.create({
-    name: String(name).trim(),
+    name: sanitizeText(name, 100),
     email,
     phone: extractMobile10(phone),
-    address,
-    state,
-    district,
-    taluka,
-    city,
-    pincode,
+    address: sanitizeText(address, 300),
+    state: sanitizeText(state, 100),
+    district: sanitizeText(district, 100),
+    taluka: sanitizeText(taluka, 100),
+    city: sanitizeText(city, 100),
+    pincode: String(pincode || "").trim(),
     gender,
     age: age ? Number(age) : undefined,
-    hospitalName: role === "hospital" ? (hospitalName || name) : "",
+    hospitalName: "",
     role,
     bloodGroup: bloodGroup || undefined,
     weightKg: weightKg ? Number(weightKg) : undefined,
-    available: role === "donor" && elig.eligible,
-    passwordHash: await bcrypt.hash(password, 12),
-    emailVerified: false
+    available: elig.eligible,
+    verified: false,
+    emailVerified: false,
+    suspended: false,
+    passwordHash: await bcrypt.hash(password, 12)
   });
 
   const accessToken = setSessionCookies(res, user);
@@ -153,7 +162,7 @@ router.post("/refresh", asyncHandler(async (req, res) => {
   const token = req.cookies?.lf_refresh;
   if (!token) return res.status(401).json({ message: "No refresh session" });
   try {
-    const payload = jwt.verify(token, getRefreshSecret());
+    const payload = jwt.verify(token, getRefreshSecret(), { algorithms: ["HS256"] });
     const user = await User.findById(payload.sub);
     if (!user || user.suspended || user.role === "admin" || user.role === "hospital" || (user.refreshTokenVersion || 0) !== (payload.ver || 0)) {
       res.clearCookie("lf_access", clearCookieOptions);
@@ -191,7 +200,7 @@ router.get("/session", asyncHandler(async (req, res) => {
 
   if (token) {
     try {
-      const payload = jwt.verify(token, process.env.JWT_ACCESS_SECRET);
+      const payload = jwt.verify(token, process.env.JWT_ACCESS_SECRET, { algorithms: ["HS256"] });
       const user = await User.findById(payload.sub);
       if (user && !user.suspended && !(user.role === "hospital" && user.hospitalApprovalStatus !== "approved")) {
         return res.json({ user: serializeUser(user) });
@@ -204,7 +213,7 @@ router.get("/session", asyncHandler(async (req, res) => {
   const refreshToken = req.cookies?.lf_refresh;
   if (refreshToken) {
     try {
-      const payload = jwt.verify(refreshToken, getRefreshSecret());
+      const payload = jwt.verify(refreshToken, getRefreshSecret(), { algorithms: ["HS256"] });
       const user = await User.findById(payload.sub);
       if (user && !user.suspended && user.role !== "admin" && user.role !== "hospital" && (user.refreshTokenVersion || 0) === (payload.ver || 0)) {
         const accessToken = setSessionCookies(res, user);
@@ -239,17 +248,17 @@ router.patch("/profile", requireAuth, [
   if (firstValidationError(req, res)) return;
   const user = req.user;
 
-  if (typeof req.body.name === "string") user.name = req.body.name.trim();
+  if (typeof req.body.name === "string") user.name = sanitizeText(req.body.name, 100);
   if (typeof req.body.phone === "string" && req.body.phone.trim()) user.phone = extractMobile10(req.body.phone);
-  if (typeof req.body.address === "string") user.address = req.body.address;
-  if (typeof req.body.state === "string") user.state = req.body.state;
-  if (typeof req.body.district === "string") user.district = req.body.district;
-  if (typeof req.body.taluka === "string") user.taluka = req.body.taluka;
-  if (typeof req.body.city === "string") user.city = req.body.city;
-  if (typeof req.body.pincode === "string") user.pincode = req.body.pincode;
+  if (typeof req.body.address === "string") user.address = sanitizeText(req.body.address, 300);
+  if (typeof req.body.state === "string") user.state = sanitizeText(req.body.state, 100);
+  if (typeof req.body.district === "string") user.district = sanitizeText(req.body.district, 100);
+  if (typeof req.body.taluka === "string") user.taluka = sanitizeText(req.body.taluka, 100);
+  if (typeof req.body.city === "string") user.city = sanitizeText(req.body.city, 100);
+  if (typeof req.body.pincode === "string") user.pincode = req.body.pincode.trim();
   if (["male", "female", "other"].includes(req.body.gender)) user.gender = req.body.gender;
   if (req.body.age !== undefined) user.age = req.body.age ? Number(req.body.age) : undefined;
-  if (typeof req.body.hospitalName === "string" && user.role === "hospital") user.hospitalName = req.body.hospitalName;
+  if (typeof req.body.hospitalName === "string" && user.role === "hospital") user.hospitalName = sanitizeText(req.body.hospitalName, 150);
   if (req.body.bloodGroup !== undefined) user.bloodGroup = req.body.bloodGroup || undefined;
   if (req.body.weightKg !== undefined) user.weightKg = req.body.weightKg ? Number(req.body.weightKg) : undefined;
   if (req.body.lastDonationAt !== undefined) {
@@ -267,9 +276,9 @@ router.patch("/profile", requireAuth, [
   if (req.body.medicalHistory && typeof req.body.medicalHistory === "object" && user.role === "donor") {
     const mh = req.body.medicalHistory;
     user.medicalHistory = {
-      allergies: String(mh.allergies ?? user.medicalHistory?.allergies ?? "").trim().slice(0, 300),
-      medications: String(mh.medications ?? user.medicalHistory?.medications ?? "").trim().slice(0, 300),
-      chronicConditions: String(mh.chronicConditions ?? user.medicalHistory?.chronicConditions ?? "").trim().slice(0, 300),
+      allergies: sanitizeText(mh.allergies ?? user.medicalHistory?.allergies ?? "", 300),
+      medications: sanitizeText(mh.medications ?? user.medicalHistory?.medications ?? "", 300),
+      chronicConditions: sanitizeText(mh.chronicConditions ?? user.medicalHistory?.chronicConditions ?? "", 300),
       recentSurgeryOrTattoo: Boolean(mh.recentSurgeryOrTattoo),
       lastUpdatedAt: new Date()
     };
@@ -326,16 +335,16 @@ async function issueOtp(req, res, purpose) {
   }
 }
 
-router.post("/forgot-password", authLimiter, [
+router.post("/forgot-password", otpLimiter, [
   body("email").isEmail().normalizeEmail().withMessage("Enter a valid email address")
 ], asyncHandler(async (req, res) => {
   if (firstValidationError(req, res)) return;
   return issueOtp(req, res, "password_reset");
 }));
 
-router.post("/reset-password", authLimiter, [
+router.post("/reset-password", otpLimiter, [
   body("email").isEmail().normalizeEmail().withMessage("Enter a valid email address"),
-  body("otp").matches(/^\d{6}$/).withMessage("OTP must be 6 digits"),
+  body("otp").trim().matches(/^[a-fA-F0-9]{64}$/).withMessage("Reset token must be a valid 64-character hex security token"),
   body("password").isLength({ min: 10, max: 128 }).withMessage("Password must be at least 10 characters")
 ], asyncHandler(async (req, res) => {
   if (firstValidationError(req, res)) return;
@@ -346,38 +355,43 @@ router.post("/reset-password", authLimiter, [
     consumedAt: { $exists: false },
     expiresAt: { $gt: new Date() }
   }).sort({ createdAt: -1 });
-  if (!record) return res.status(400).json({ message: "OTP expired or not found. Request a new code." });
-  if (record.attempts >= 5) return res.status(429).json({ message: "Too many attempts. Request a new code." });
+  if (!record) return res.status(400).json({ message: "Security token expired or not found. Request a new one." });
+  if (record.attempts >= 5) {
+    await EmailOtp.deleteMany({ email, purpose: "password_reset" });
+    return res.status(429).json({ message: "Too many failed attempts. Request a new token." });
+  }
 
   record.attempts += 1;
-  if (record.otpHash !== hashOtp(req.body.otp)) {
+  const candidateHash = Buffer.from(hashOtp(req.body.otp), "hex");
+  const expectedHash = Buffer.from(record.otpHash, "hex");
+  if (candidateHash.length !== expectedHash.length || !crypto.timingSafeEqual(candidateHash, expectedHash)) {
     await record.save();
-    return res.status(400).json({ message: "Incorrect OTP." });
+    return res.status(400).json({ message: "Incorrect security token." });
   }
 
   const user = await User.findOne({ email });
-  if (!user) return res.status(400).json({ message: "OTP expired or not found. Request a new code." });
+  if (!user) return res.status(400).json({ message: "Security token expired or not found. Request a new one." });
   user.passwordHash = await bcrypt.hash(req.body.password, 12);
   user.refreshTokenVersion = (user.refreshTokenVersion || 0) + 1;
   await user.save();
 
-  record.consumedAt = new Date();
-  await record.save();
-  await EmailOtp.deleteMany({ email, purpose: "password_reset", _id: { $ne: record._id } });
+  // One-time use: delete token records immediately after successful verification
+  await EmailOtp.deleteMany({ email, purpose: "password_reset" });
 
   res.clearCookie("lf_access", clearCookieOptions);
   res.clearCookie("lf_refresh", clearCookieOptions);
   res.clearCookie("lf_admin_access", clearCookieOptions);
+  res.clearCookie("lf_hospital_access", clearCookieOptions);
   res.json({ message: "Password reset successful. Please sign in with your new password." });
 }));
 
-router.post("/send-verification-otp", requireAuth, asyncHandler(async (req, res) => {
+router.post("/send-verification-otp", requireAuth, otpLimiter, asyncHandler(async (req, res) => {
   req.body = { ...req.body, email: req.user.email };
   return issueOtp(req, res, "email_verification");
 }));
 
-router.post("/verify-email", requireAuth, [
-  body("otp").matches(/^\d{6}$/).withMessage("Enter the six-digit OTP.")
+router.post("/verify-email", requireAuth, otpLimiter, [
+  body("otp").trim().matches(/^[a-fA-F0-9]{64}$/).withMessage("Enter the 64-character hex verification token from your email.")
 ], asyncHandler(async (req, res) => {
   if (firstValidationError(req, res)) return;
   const email = req.user.email;
@@ -387,19 +401,26 @@ router.post("/verify-email", requireAuth, [
     consumedAt: { $exists: false },
     expiresAt: { $gt: new Date() }
   }).sort({ createdAt: -1 });
-  if (!record) return res.status(400).json({ message: "OTP expired or not found. Request a new code." });
-  if (record.attempts >= 5) return res.status(429).json({ message: "Too many attempts. Request a new code." });
+  if (!record) return res.status(400).json({ message: "Verification token expired or not found. Request a new one." });
+  if (record.attempts >= 5) {
+    await EmailOtp.deleteMany({ email, purpose: "email_verification" });
+    return res.status(429).json({ message: "Too many failed attempts. Request a new token." });
+  }
 
   record.attempts += 1;
-  if (record.otpHash !== hashOtp(req.body.otp)) {
+  const candidateHash = Buffer.from(hashOtp(req.body.otp), "hex");
+  const expectedHash = Buffer.from(record.otpHash, "hex");
+  if (candidateHash.length !== expectedHash.length || !crypto.timingSafeEqual(candidateHash, expectedHash)) {
     await record.save();
-    return res.status(400).json({ message: "Incorrect OTP." });
+    return res.status(400).json({ message: "Incorrect verification token." });
   }
 
   req.user.emailVerified = true;
   await req.user.save();
-  record.consumedAt = new Date();
-  await record.save();
+
+  // One-time use: delete verification token immediately after use
+  await EmailOtp.deleteMany({ email, purpose: "email_verification" });
+
   res.json({ message: "Email verified successfully.", emailVerified: true, user: serializeUser(req.user) });
 }));
 

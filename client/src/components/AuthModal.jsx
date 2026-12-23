@@ -84,32 +84,28 @@ export default function AuthModal({
           setSubmitting(false);
           return;
         }
-        if (form.role === "donor") {
-          if (!form.age || Number(form.age) < 12 || Number(form.age) > 100) {
-            setError("Enter a valid age (years) for donor eligibility evaluation.");
-            setSubmitting(false);
-            return;
-          }
-          if (!form.weightKg || Number(form.weightKg) < 30 || Number(form.weightKg) > 300) {
-            setError("Enter your body weight in kg (minimum 50 kg required to donate).");
-            setSubmitting(false);
-            return;
-          }
+        if (!form.age || Number(form.age) < 12 || Number(form.age) > 100) {
+          setError("Enter a valid age (years) for donor eligibility evaluation.");
+          setSubmitting(false);
+          return;
+        }
+        if (!form.weightKg || Number(form.weightKg) < 30 || Number(form.weightKg) > 300) {
+          setError("Enter your body weight in kg (minimum 50 kg required to donate).");
+          setSubmitting(false);
+          return;
         }
         const payload = {
           name: form.name.trim(),
           email: form.email,
           password: form.password,
-          role: form.role,
           gender: form.gender,
           age: form.age ? Number(form.age) : undefined,
           phone: extractMobile10(form.phone),
           address: form.address,
           city: form.city,
           pincode: form.pincode.trim(),
-          hospitalName: form.role === "hospital" ? form.hospitalName || form.name : undefined,
-          bloodGroup: form.role === "hospital" ? undefined : form.bloodGroup,
-          weightKg: form.role === "donor" && form.weightKg ? Number(form.weightKg) : undefined
+          bloodGroup: form.bloodGroup,
+          weightKg: Number(form.weightKg)
         };
         const res = await api("/auth/register", {
           method: "POST",
@@ -144,9 +140,9 @@ export default function AuthModal({
 
   const titles = {
     login: "Sign in to LifeFlow",
-    register: "Join the LifeFlow network",
+    register: "Register as a Blood Donor",
     forgot: "Reset your password",
-    reset: "Enter verification code"
+    reset: "Enter email security token"
   };
 
   return (
@@ -174,112 +170,81 @@ export default function AuthModal({
                 />
               </label>
               <label>
-                Account type *
+                Account role
+                <input type="text" readOnly value="Blood Donor" aria-label="Account role" />
+              </label>
+            </div>
+
+            <div className="form-two">
+              <label>
+                Blood group *
                 <select
-                  name="role"
-                  value={form.role === "hospital" ? "donor" : form.role}
-                  onChange={(e) => setForm({ ...form, role: e.target.value })}
+                  name="bloodGroup"
+                  value={form.bloodGroup}
+                  onChange={(e) => setForm({ ...form, bloodGroup: e.target.value })}
                 >
-                  <option value="donor">Blood Donor</option>
-                  <option value="seeker">Patient / Seeker</option>
+                  {groups.map((g) => <option key={g} value={g}>{g}</option>)}
+                </select>
+              </label>
+              <label>
+                Gender (cooldown rule)
+                <select
+                  name="gender"
+                  value={form.gender}
+                  onChange={(e) => setForm({ ...form, gender: e.target.value })}
+                >
+                  <option value="male">Male (90d)</option>
+                  <option value="female">Female (120d)</option>
+                  <option value="other">Other (90d)</option>
                 </select>
               </label>
             </div>
 
-            {(
-              <div className="form-two">
-                <label>
-                  Blood group *
-                  <select
-                    name="bloodGroup"
-                    value={form.bloodGroup}
-                    onChange={(e) => setForm({ ...form, bloodGroup: e.target.value })}
-                  >
-                    {groups.map((g) => <option key={g} value={g}>{g}</option>)}
-                  </select>
-                </label>
-                {form.role === "donor" ? (
-                  <label>
-                    Gender (cooldown rule)
-                    <select
-                      name="gender"
-                      value={form.gender}
-                      onChange={(e) => setForm({ ...form, gender: e.target.value })}
-                    >
-                      <option value="male">Male (90d)</option>
-                      <option value="female">Female (120d)</option>
-                      <option value="other">Other (90d)</option>
-                    </select>
-                  </label>
-                ) : (
-                  <label>
-                    Mobile (10 digits) *
-                    <input
-                      type="tel"
-                      name="phone"
-                      inputMode="numeric"
-                      required
-                      maxLength={10}
-                      pattern="[6-9]\d{9}"
-                      autoComplete="tel"
-                      value={form.phone}
-                      onChange={(e) => setForm({ ...form, phone: e.target.value.replace(/\D/g, "").slice(0, 10) })}
-                      placeholder="9876543210"
-                    />
-                  </label>
-                )}
-              </div>
-            )}
-
-            {form.role === "donor" && (
-              <div className="form-two">
-                <label>
-                  Age (years, 18–65 fit) *
-                  <input
-                    type="number"
-                    name="age"
-                    required
-                    min={12}
-                    max={100}
-                    value={form.age}
-                    onChange={(e) => setForm({ ...form, age: e.target.value })}
-                    placeholder="e.g. 26"
-                  />
-                </label>
-                <label>
-                  Weight (kg, min 50 fit) *
-                  <input
-                    type="number"
-                    name="weightKg"
-                    required
-                    min={30}
-                    max={300}
-                    value={form.weightKg}
-                    onChange={(e) => setForm({ ...form, weightKg: e.target.value })}
-                    placeholder="Min 50 kg"
-                  />
-                </label>
-              </div>
-            )}
+            <div className="form-two">
+              <label>
+                Age (years, 18–65 fit) *
+                <input
+                  type="number"
+                  name="age"
+                  required
+                  min={12}
+                  max={100}
+                  value={form.age}
+                  onChange={(e) => setForm({ ...form, age: e.target.value })}
+                  placeholder="e.g. 26"
+                />
+              </label>
+              <label>
+                Weight (kg, min 50 fit) *
+                <input
+                  type="number"
+                  name="weightKg"
+                  required
+                  min={30}
+                  max={300}
+                  value={form.weightKg}
+                  onChange={(e) => setForm({ ...form, weightKg: e.target.value })}
+                  placeholder="Min 50 kg"
+                />
+              </label>
+            </div>
 
             <div className="form-two">
-              {form.role !== "seeker" && (
-                <label>
-                  Mobile (10 digits) *
-                  <input
-                    type="tel"
-                    name="phone"
-                    inputMode="numeric"
-                    required
-                    maxLength={10}
-                    pattern="[6-9]\d{9}"
-                    autoComplete="tel"
-                    value={form.phone}
-                    onChange={(e) => setForm({ ...form, phone: e.target.value.replace(/\D/g, "").slice(0, 10) })}
-                    placeholder="9876543210"
-                  />
-                </label>
-              )}
+              <label>
+                Mobile (10 digits) *
+                <input
+                  type="tel"
+                  name="phone"
+                  inputMode="numeric"
+                  required
+                  maxLength={10}
+                  pattern="[6-9]\d{9}"
+                  autoComplete="tel"
+                  value={form.phone}
+                  onChange={(e) => setForm({ ...form, phone: e.target.value.replace(/\D/g, "").slice(0, 10) })}
+                  placeholder="9876543210"
+                />
+              </label>
               <label>
                 Pincode (6 digits)
                 <input
@@ -341,18 +306,18 @@ export default function AuthModal({
 
         {mode === "reset" && (
           <label>
-            6-digit email OTP *
+            64-character email security token *
             <input
               type="text"
               name="otp"
               required
-              inputMode="numeric"
               autoComplete="one-time-code"
-              pattern="\d{6}"
-              maxLength={6}
+              pattern="[a-fA-F0-9]{64}"
+              minLength={64}
+              maxLength={64}
               value={form.otp}
-              onChange={(e) => setForm({ ...form, otp: e.target.value.replace(/\D/g, "") })}
-              placeholder="123456"
+              onChange={(e) => setForm({ ...form, otp: e.target.value.replace(/[^a-fA-F0-9]/g, "") })}
+              placeholder="Paste 64-character token from email"
             />
           </label>
         )}

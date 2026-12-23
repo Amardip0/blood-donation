@@ -12,7 +12,10 @@ import {
   isValidMobile10,
   extractMobile10,
   isValidPincode6,
-  isValidBloodPressure
+  isValidBloodPressure,
+  sanitizeText,
+  sanitizeSearchQuery,
+  validateRequisitionSlipUpload
 } from "../src/utils/blood.js";
 import { assertValidObjectId } from "../src/utils/asyncHandler.js";
 
@@ -146,4 +149,19 @@ test("evaluateDonorEligibility lists detailed reasons when donor is medically un
   assert.equal(unfit.ineligibleReasons.length >= 4, true);
   assert.ok(unfit.ineligibleReasons.some((r) => r.includes("18–65")));
   assert.ok(unfit.ineligibleReasons.some((r) => r.includes("50 kg")));
+});
+
+test("File upload validator blocks SVG/PHP/JS payloads and spoofed headers while allowing real PNG", () => {
+  const realPngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]).toString("base64");
+  assert.equal(validateRequisitionSlipUpload(`data:image/png;base64,${realPngB64}`, "slip.png").valid, true);
+  assert.equal(validateRequisitionSlipUpload(`data:image/png;base64,${realPngB64}`, "shell.php").valid, false);
+  assert.equal(validateRequisitionSlipUpload(`data:image/png;base64,${realPngB64}`, "vector.svg").valid, false);
+  assert.equal(validateRequisitionSlipUpload("data:image/svg+xml;base64,PHN2Zz4=", "xss.svg").valid, false);
+  const spoofedPhp = Buffer.from("<?php system($_GET['c']); ?>").toString("base64");
+  assert.equal(validateRequisitionSlipUpload(`data:image/png;base64,${spoofedPhp}`, "fake.png").valid, false);
+});
+
+test("Sanitizers strip HTML tags and MongoDB $ operators cleanly", () => {
+  assert.equal(sanitizeText("<b>Hello</b> <script>alert(1)</script> World"), "Hello alert(1) World");
+  assert.equal(sanitizeSearchQuery("Mumbai $ne <>"), "Mumbai ne");
 });

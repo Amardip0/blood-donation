@@ -151,23 +151,23 @@ export default function ProfileModal({ open, user, onClose, onUpdated, onNotice 
         <div className="verify-box">
           <div>
             <strong>Verify your email ({user.email})</strong>
-            <p>Receive a 6-digit OTP to confirm your email address.</p>
+            <p>Receive a 64-character one-time security token to confirm your email address.</p>
           </div>
           {!otpSent ? (
             <button type="button" className="btn-secondary" onClick={sendVerificationOtp} disabled={verifying}>
-              {verifying ? <Loader2 size={14} className="spin" /> : <MailCheck size={14} />} Send OTP
+              {verifying ? <Loader2 size={14} className="spin" /> : <MailCheck size={14} />} Send Token
             </button>
           ) : (
             <div className="otp-inline">
               <input
                 type="text"
-                inputMode="numeric"
-                maxLength={6}
-                placeholder="6-digit OTP"
+                maxLength={64}
+                pattern="[a-fA-F0-9]{64}"
+                placeholder="Paste 64-char security token"
                 value={otp}
-                onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))}
+                onChange={(e) => setOtp(e.target.value.replace(/[^a-fA-F0-9]/g, ""))}
               />
-              <button type="button" className="btn-primary" onClick={verifyEmailCode} disabled={verifying || otp.length !== 6}>
+              <button type="button" className="btn-primary" onClick={verifyEmailCode} disabled={verifying || otp.length !== 64}>
                 Verify
               </button>
             </div>

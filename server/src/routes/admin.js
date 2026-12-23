@@ -8,7 +8,7 @@ import BloodRequest from "../models/BloodRequest.js";
 import Inventory from "../models/Inventory.js";
 import { requireAdmin } from "../middleware/auth.js";
 import { asyncHandler, assertValidObjectId } from "../utils/asyncHandler.js";
-import { extractMobile10, isValidMobile10, isValidPincode6 } from "../utils/blood.js";
+import { extractMobile10, isValidMobile10, isValidPincode6, sanitizeSearchQuery, sanitizeText } from "../utils/blood.js";
 import { createAndDispatchNotification } from "./notifications.js";
 import {
   clearCookieOptions,
@@ -19,18 +19,25 @@ import {
 
 const router = Router();
 
-// Strict brute-force protection: max 5 failed admin login/gate attempts per 15 minutes
-const adminLoginLimiter = rateLimit({
+// Strict brute-force protection: max 5 gate attempts / 15m, max 10 admin login attempts / 15m
+const adminGateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 5,
-  skipSuccessfulRequests: true,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { message: "Too many failed administrator attempts. Try again in 15 minutes." }
+  message: { message: "Too many security passkey attempts. Try again in 15 minutes." }
+});
+
+const adminLoginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Too many administrator login attempts. Try again in 15 minutes." }
 });
 
 // Secret security gate endpoint triggered by double-click / Ctrl+Shift+A shortcut
-router.post("/verify-gate", adminLoginLimiter, (req, res) => {
+router.post("/verify-gate", adminGateLimiter, (req, res) => {
   const supplied = String(req.body?.passkey || "");
   const expected = process.env.ADMIN_PORTAL_KEY || (process.env.NODE_ENV === "production" ? "" : "LifeFlow@Admin91");
   if (!expected) {
@@ -133,15 +140,15 @@ router.post("/hospitals", [
     return res.status(409).json({ message: "Email already registered" });
   }
   const created = await User.create({
-    name: hospitalName,
-    hospitalName,
-    hospitalLicenseNo,
+    name: sanitizeText(hospitalName, 150),
+    hospitalName: sanitizeText(hospitalName, 150),
+    hospitalLicenseNo: sanitizeText(hospitalLicenseNo, 80),
     hospitalApprovalStatus: "approved",
     email,
     phone: extractMobile10(phone),
-    address,
-    city,
-    pincode,
+    address: sanitizeText(address, 300),
+    city: sanitizeText(city, 100),
+    pincode: String(pincode || "").trim(),
     role: "hospital",
     verified: true,
     emailVerified: true,
@@ -164,7 +171,7 @@ router.patch("/hospitals/:id/approval", [
 
   hospital.hospitalApprovalStatus = status;
   hospital.verified = status === "approved";
-  hospital.hospitalRejectionReason = status === "rejected" ? String(reason).trim().slice(0, 300) : "";
+  hospital.hospitalRejectionReason = status === "rejected" ? sanitizeText(reason, 300) : "";
   await hospital.save();
 
   await createAndDispatchNotification({
@@ -195,8 +202,9 @@ router.get("/users", asyncHandler(async (req, res) => {
   if (req.query.role && ["donor", "seeker", "hospital", "admin"].includes(req.query.role)) {
     filter.role = req.query.role;
   }
-  if (req.query.search && String(req.query.search).trim()) {
-    const q = String(req.query.search).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const cleanSearch = sanitizeSearchQuery(req.query.search, 100);
+  if (cleanSearch) {
+    const q = cleanSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const regex = new RegExp(q, "i");
     filter.$or = [{ name: regex }, { email: regex }, { hospitalName: regex }, { city: regex }, { pincode: regex }];
   }

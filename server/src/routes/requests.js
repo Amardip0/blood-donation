@@ -5,7 +5,17 @@ import rateLimit from "express-rate-limit";
 import BloodRequest from "../models/BloodRequest.js";
 import User from "../models/User.js";
 import { requireAuth, optionalAuth, allowRoles } from "../middleware/auth.js";
-import { BLOOD_GROUPS, canDonateTo, evaluateDonorEligibility, extractMobile10, isValidMobile10, isValidPersonName, normalizePhoneDigits } from "../utils/blood.js";
+import {
+  BLOOD_GROUPS,
+  canDonateTo,
+  evaluateDonorEligibility,
+  extractMobile10,
+  isValidMobile10,
+  isValidPersonName,
+  sanitizeSearchQuery,
+  sanitizeText,
+  validateRequisitionSlipUpload
+} from "../utils/blood.js";
 import { createAndDispatchNotification } from "./notifications.js";
 import { asyncHandler, assertValidObjectId } from "../utils/asyncHandler.js";
 
@@ -13,10 +23,18 @@ const router = Router();
 
 const guestRequestLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Too many blood requests from this network. Please wait 15 minutes." }
+});
+
+const cancelRequestLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
   limit: 15,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { message: "Too many blood requests from this network. Please wait a few minutes." }
+  message: { message: "Too many cancellation attempts. Please try again later." }
 });
 
 async function generateTrackingCode() {
@@ -26,13 +44,6 @@ async function generateTrackingCode() {
     if (!exists) return code;
   }
   return `LF-${Date.now().toString().slice(-6)}`;
-}
-
-function isValidSlipImage(value) {
-  if (!value) return true;
-  if (typeof value !== "string") return false;
-  if (value.length > 900_000) return false; // ~650KB binary max
-  return /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(value);
 }
 
 function formatPledge(p, revealContact) {
@@ -107,8 +118,9 @@ router.get("/", optionalAuth, asyncHandler(async (req, res) => {
   }
   if (bloodGroup && BLOOD_GROUPS.includes(bloodGroup)) filter.bloodGroup = bloodGroup;
   if (urgency && ["normal", "urgent", "critical"].includes(urgency)) filter.urgency = urgency;
-  if (search && String(search).trim()) {
-    const q = String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const cleanSearch = sanitizeSearchQuery(search, 100);
+  if (cleanSearch) {
+    const q = cleanSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const regex = new RegExp(q, "i");
     filter.$or = [{ hospitalName: regex }, { patientName: regex }, { address: regex }, { bloodGroup: regex }, { trackingCode: regex }];
   }
@@ -136,16 +148,23 @@ router.get("/track/:trackingCode", optionalAuth, asyncHandler(async (req, res) =
   res.json({ request: formatRequestForUser(item, req.user, { byTrackingLink: true }) });
 }));
 
-// Guest/Seeker cancel by tracking code + matching phone verification
-router.post("/track/:trackingCode/cancel", asyncHandler(async (req, res) => {
+// Guest/Seeker cancel by tracking code + strict authorization or full contact phone verification
+router.post("/track/:trackingCode/cancel", optionalAuth, cancelRequestLimiter, asyncHandler(async (req, res) => {
   const code = String(req.params.trackingCode || "").trim().toUpperCase();
+  if (!/^LF-\d{4,8}$/.test(code)) {
+    return res.status(400).json({ message: "Invalid tracking code." });
+  }
   const item = await BloodRequest.findOne({ trackingCode: code });
   if (!item) return res.status(404).json({ message: "Request not found" });
   if (item.status === "fulfilled") return res.status(400).json({ message: "Fulfilled requests cannot be cancelled." });
 
-  const phoneDigits = normalizePhoneDigits(req.body?.contactPhone);
-  if (item.normalizedPhone && phoneDigits && !item.normalizedPhone.endsWith(phoneDigits.slice(-6))) {
-    return res.status(403).json({ message: "Contact phone does not match this tracking code." });
+  const isStaff = Boolean(req.user && ["admin", "hospital"].includes(req.user.role));
+  const isOwner = Boolean(req.user && item.requester && String(item.requester) === String(req.user._id));
+  const suppliedPhone = extractMobile10(req.body?.contactPhone || "");
+  const phoneMatches = Boolean(item.normalizedPhone && suppliedPhone.length === 10 && item.normalizedPhone === suppliedPhone);
+
+  if (!isStaff && !isOwner && !phoneMatches) {
+    return res.status(403).json({ message: "Valid 10-digit contact mobile matching this tracking code is required to cancel." });
   }
 
   item.status = "cancelled";
@@ -160,6 +179,16 @@ router.post("/track/:trackingCode/cancel", asyncHandler(async (req, res) => {
   io.emit("request-updated", formatRequestForUser(populated, null));
 
   res.json({ request: formatRequestForUser(populated, null, { byTrackingLink: true }), message: "Request cancelled." });
+}));
+
+// Single request lookup with strict field projection (IDOR-safe)
+router.get("/:id", optionalAuth, asyncHandler(async (req, res) => {
+  assertValidObjectId(req.params.id, "request ID");
+  const item = await BloodRequest.findById(req.params.id)
+    .populate("requester", "name role")
+    .populate("matchedDonors", "name bloodGroup phone verified");
+  if (!item) return res.status(404).json({ message: "Request not found" });
+  res.json({ request: formatRequestForUser(item, req.user) });
 }));
 
 // Role-aware personal / operational queue
@@ -222,8 +251,9 @@ router.post("/", optionalAuth, guestRequestLimiter, [
   }
   const contactPhone = normalizedPhone;
 
-  if (req.body.requisitionSlip && !isValidSlipImage(req.body.requisitionSlip)) {
-    return res.status(400).json({ message: "Requisition slip must be a valid PNG/JPG/WebP image under 650 KB." });
+  const slipCheck = validateRequisitionSlipUpload(req.body.requisitionSlip, req.body.requisitionSlipName);
+  if (!slipCheck.valid) {
+    return res.status(400).json({ message: slipCheck.message });
   }
 
   // Enforce max 2 active requests per phone number to prevent spam
@@ -254,18 +284,18 @@ router.post("/", optionalAuth, guestRequestLimiter, [
     requester: req.user?._id || undefined,
     isGuestRequest: isGuest,
     trackingCode,
-    patientName,
+    patientName: sanitizeText(patientName, 100),
     bloodGroup,
     units: unitsNeeded,
     unitsRequired: unitsNeeded,
     unitsPledged: 0,
     unitsFulfilled: 0,
     urgency,
-    hospitalName,
-    address,
+    hospitalName: sanitizeText(hospitalName, 150),
+    address: sanitizeText(address, 300),
     contactPhone,
     normalizedPhone,
-    notes,
+    notes: sanitizeText(notes, 500),
     requisitionSlip,
     status: "pending"
   });

@@ -5,7 +5,7 @@ import rateLimit from "express-rate-limit";
 import User from "../models/User.js";
 import { requireHospital } from "../middleware/auth.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
-import { extractMobile10, isValidMobile10, isValidPersonName, isValidPincode6 } from "../utils/blood.js";
+import { extractMobile10, isValidMobile10, isValidPersonName, isValidPincode6, sanitizeText } from "../utils/blood.js";
 import { createAndDispatchNotification } from "./notifications.js";
 import {
   clearCookieOptions,
@@ -18,11 +18,10 @@ const router = Router();
 
 const hospitalAuthLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 15,
-  skipSuccessfulRequests: true,
+  limit: 10,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { message: "Too many failed hospital login attempts. Please wait 15 minutes." }
+  message: { message: "Too many hospital authentication attempts. Please wait 15 minutes." }
 });
 
 // New Hospital Partner Application (starts as pending until Admin approves!)
@@ -58,16 +57,18 @@ router.post("/register", hospitalAuthLimiter, [
     return res.status(409).json({ message: "An account with this email already exists." });
   }
 
+  const cleanHospitalName = sanitizeText(hospitalName, 150);
+  const cleanLicense = sanitizeText(hospitalLicenseNo, 80);
   const created = await User.create({
-    name: name || hospitalName,
-    hospitalName,
-    hospitalLicenseNo,
+    name: name ? sanitizeText(name, 100) : cleanHospitalName,
+    hospitalName: cleanHospitalName,
+    hospitalLicenseNo: cleanLicense,
     hospitalApprovalStatus: "pending",
     email,
     phone: extractMobile10(phone),
-    address,
-    city,
-    pincode,
+    address: sanitizeText(address, 300),
+    city: sanitizeText(city, 100),
+    pincode: String(pincode || "").trim(),
     role: "hospital",
     verified: false,
     emailVerified: false,

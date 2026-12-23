@@ -414,12 +414,15 @@ router.post("/:id/reply", allowRoles("admin", "hospital"), [
 
 router.patch("/:id/read", asyncHandler(async (req, res) => {
   assertValidObjectId(req.params.id, "notification ID");
-  const updated = await Notification.findByIdAndUpdate(
-    req.params.id,
+  const filter = req.user.role === "admin"
+    ? { _id: req.params.id }
+    : { _id: req.params.id, $or: [{ recipientIds: req.user._id }, { sender: req.user._id }] };
+  const updated = await Notification.findOneAndUpdate(
+    filter,
     { $addToSet: { readBy: req.user._id } },
     { new: true }
   );
-  if (!updated) return res.status(404).json({ message: "Notification not found" });
+  if (!updated) return res.status(404).json({ message: "Notification not found or access denied" });
   res.json({ notification: formatNotification(updated, req.user._id) });
 }));
 

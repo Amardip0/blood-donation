@@ -7,14 +7,25 @@ import { api } from "../lib/api";
 import { canDonateTo, compatibleDonors, formatDateTime, groups, toTelUrl, toWhatsAppUrl } from "../lib/blood";
 import LocationFilterBar from "./LocationFilterBar";
 
+function escapePinHtml(v) {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 const iconCache = new Map();
 function makeMarkerIcon(variant, label, dimmed = false) {
-  const key = `${variant}:${label}:${dimmed}`;
+  const safeVariant = String(variant || "").replace(/[^a-z0-9_-]/gi, "");
+  const safeLabel = escapePinHtml(label);
+  const key = `${safeVariant}:${safeLabel}:${dimmed}`;
   if (iconCache.has(key)) return iconCache.get(key);
-  const cls = `lf-map-pin ${variant}${dimmed ? " dimmed" : ""}`;
+  const cls = `lf-map-pin ${safeVariant}${dimmed ? " dimmed" : ""}`;
   const icon = L.divIcon({
     className: "lf-div-icon",
-    html: `<div class="${cls}"><span>${label}</span></div>`,
+    html: `<div class="${cls}"><span>${safeLabel}</span></div>`,
     iconSize: [34, 34],
     iconAnchor: [17, 17],
     popupAnchor: [0, -16]

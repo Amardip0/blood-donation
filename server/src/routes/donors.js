@@ -8,7 +8,8 @@ import {
   canDonateTo,
   evaluateDonorEligibility,
   maskPhone,
-  MIN_DONOR_WEIGHT_KG
+  MIN_DONOR_WEIGHT_KG,
+  sanitizeSearchQuery
 } from "../utils/blood.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 
@@ -40,12 +41,14 @@ router.get("/", optionalAuth, asyncHandler(async (req, res) => {
     const compatGroups = BLOOD_GROUPS.filter((bg) => canDonateTo(bg, compatibleFor));
     filter.bloodGroup = { $in: compatGroups };
   }
-  if (location && String(location).trim()) {
-    const locRegex = new RegExp(escapeRx(location), "i");
+  const cleanLocation = sanitizeSearchQuery(location, 100);
+  if (cleanLocation) {
+    const locRegex = new RegExp(escapeRx(cleanLocation), "i");
     andFilters.push({ $or: [{ city: locRegex }, { taluka: locRegex }, { district: locRegex }, { state: locRegex }, { address: locRegex }, { pincode: locRegex }] });
   }
-  if (search && String(search).trim()) {
-    const regex = new RegExp(escapeRx(search), "i");
+  const cleanSearch = sanitizeSearchQuery(search, 100);
+  if (cleanSearch) {
+    const regex = new RegExp(escapeRx(cleanSearch), "i");
     andFilters.push({ $or: [{ name: regex }, { city: regex }, { taluka: regex }, { district: regex }, { state: regex }, { pincode: regex }, { bloodGroup: regex }] });
   }
   if (andFilters.length) filter.$and = andFilters;
