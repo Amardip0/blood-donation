@@ -1,7 +1,40 @@
 import nodemailer from "nodemailer";
 
 function cleanEnv(val) {
-  return String(val || "").trim().replace(/^["']|["']$/g, "");
+  return String(val || "")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .trim()
+    .replace(/^["']+|["']+$/g, "")
+    .trim();
+}
+
+function getApiKey(name) {
+  return cleanEnv(process.env[name])
+    .replace(/^(?:RESEND_API_KEY|BREVO_API_KEY)\s*=\s*/i, "")
+    .replace(/^["']+|["']+$/g, "")
+    .trim();
+}
+
+export function normalizeFromHeader(rawFrom, fallback = "LifeFlow Blood Network <onboarding@resend.dev>") {
+  let s = cleanEnv(rawFrom)
+    .replace(/^(?:MAIL_FROM|SMTP_FROM_EMAIL)\s*=\s*/i, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
+  s = s.replace(/^["']+|["']+$/g, "").trim();
+  s = s.replace(/mailto:/gi, "");
+
+  const emailMatch = s.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+  if (!emailMatch) {
+    return fallback;
+  }
+  const email = emailMatch[0].trim();
+  const beforeEmail = s.slice(0, emailMatch.index);
+  const displayName = beforeEmail
+    .replace(/[<>\[\]()"'`=]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return displayName ? `${displayName} <${email}>` : email;
 }
 
 function isPlaceholder(val) {
@@ -10,7 +43,7 @@ function isPlaceholder(val) {
 }
 
 export function isSmtpConfigured() {
-  if (cleanEnv(process.env.BREVO_API_KEY) || cleanEnv(process.env.RESEND_API_KEY)) return true;
+  if (getApiKey("BREVO_API_KEY") || getApiKey("RESEND_API_KEY")) return true;
   return Boolean(
     cleanEnv(process.env.SMTP_HOST) &&
     !isPlaceholder(process.env.SMTP_USER) &&
@@ -19,19 +52,26 @@ export function isSmtpConfigured() {
 }
 
 export function getSmtpStatus() {
-  const brevoKey = cleanEnv(process.env.BREVO_API_KEY);
-  const resendKey = cleanEnv(process.env.RESEND_API_KEY);
+  const brevoKey = getApiKey("BREVO_API_KEY");
+  const resendKey = getApiKey("RESEND_API_KEY");
   const configured = isSmtpConfigured();
   const user = cleanEnv(process.env.SMTP_USER);
   const maskedUser = user.includes("@")
     ? `${user.slice(0, 2)}***@${user.split("@")[1]}`
     : "";
+  const rawMailFrom = cleanEnv(process.env.MAIL_FROM);
+  const normalizedFrom = rawMailFrom
+    ? normalizeFromHeader(rawMailFrom, maskedUser || "LifeFlow Blood Network <onboarding@resend.dev>")
+    : maskedUser;
+  const effectiveFrom = resendKey && /@(gmail|yahoo|outlook|hotmail)\.com\b|no-reply@lifeflow\.app/i.test(normalizedFrom)
+    ? "LifeFlow Blood Network <onboarding@resend.dev>"
+    : normalizedFrom;
   return {
     configured,
     transport: brevoKey ? "brevo-https" : resendKey ? "resend-https" : "smtp",
     host: configured ? (brevoKey ? "api.brevo.com" : resendKey ? "api.resend.com" : cleanEnv(process.env.SMTP_HOST)) : "",
     port: configured ? (brevoKey || resendKey ? 443 : Number(process.env.SMTP_PORT || 587)) : null,
-    from: configured ? (cleanEnv(process.env.MAIL_FROM) || maskedUser) : ""
+    from: configured ? effectiveFrom : ""
   };
 }
 
@@ -54,10 +94,10 @@ export async function verifySmtpConnection() {
   if (!isSmtpConfigured()) {
     return { ok: false, code: "NOT_CONFIGURED", message: "Email credentials not configured." };
   }
-  if (cleanEnv(process.env.BREVO_API_KEY)) {
+  if (getApiKey("BREVO_API_KEY")) {
     return { ok: true, code: "BREVO_HTTPS", message: "Brevo HTTPS API key configured (port 443)." };
   }
-  if (cleanEnv(process.env.RESEND_API_KEY)) {
+  if (getApiKey("RESEND_API_KEY")) {
     return { ok: true, code: "RESEND_HTTPS", message: "Resend HTTPS API key configured (port 443)." };
   }
   const transporter = createTransporter();
@@ -78,9 +118,10 @@ function escapeHtml(text) {
 }
 
 async function sendRawEmail({ to, toName = "", subject, text, html, transporter = null }) {
-  const brevoKey = cleanEnv(process.env.BREVO_API_KEY);
-  const resendKey = cleanEnv(process.env.RESEND_API_KEY);
-  const from = cleanEnv(process.env.MAIL_FROM) || cleanEnv(process.env.SMTP_USER) || "LifeFlow <no-reply@lifeflow.app>";
+  const brevoKey = getApiKey("BREVO_API_KEY");
+  const resendKey = getApiKey("RESEND_API_KEY");
+  const smtpFallback = normalizeFromHeader(process.env.SMTP_USER, "LifeFlow Blood Network <onboarding@resend.dev>");
+  const from = normalizeFromHeader(process.env.MAIL_FROM, smtpFallback);
 
   if (brevoKey) {
     const fromEmailMatch = from.match(/<([^>]+)>/);
@@ -102,7 +143,7 @@ async function sendRawEmail({ to, toName = "", subject, text, html, transporter 
   }
 
   if (resendKey) {
-    const resendFrom = /@(gmail|yahoo|outlook|hotmail)\.com\b/i.test(from) || from.includes("no-reply@lifeflow.app")
+    const resendFrom = /@(gmail|yahoo|outlook|hotmail)\.com\b|no-reply@lifeflow\.app/i.test(from)
       ? "LifeFlow Blood Network <onboarding@resend.dev>"
       : from;
     const r = await fetch("https://api.resend.com/emails", {
@@ -180,7 +221,7 @@ export async function sendNotificationEmails({
     };
   }
 
-  const transporter = (!cleanEnv(process.env.BREVO_API_KEY) && !cleanEnv(process.env.RESEND_API_KEY))
+  const transporter = (!getApiKey("BREVO_API_KEY") && !getApiKey("RESEND_API_KEY"))
     ? createTransporter()
     : null;
   const mailSubject = subject || `[LifeFlow ${severity.toUpperCase()}] ${title}`;

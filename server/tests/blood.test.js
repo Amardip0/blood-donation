@@ -165,3 +165,32 @@ test("Sanitizers strip HTML tags and MongoDB $ operators cleanly", () => {
   assert.equal(sanitizeText("<b>Hello</b> <script>alert(1)</script> World"), "Hello alert(1) World");
   assert.equal(sanitizeSearchQuery("Mumbai $ne <>"), "Mumbai ne");
 });
+
+import { normalizeFromHeader } from "../src/services/email.js";
+
+test("normalizeFromHeader repairs malformed MAIL_FROM formats for Resend", () => {
+  assert.equal(
+    normalizeFromHeader('"LifeFlow Blood Network" <alerts@amardip.me>'),
+    "LifeFlow Blood Network <alerts@amardip.me>"
+  );
+  assert.equal(
+    normalizeFromHeader("MAIL_FROM=LifeFlow Blood Network <alerts@amardip.me>"),
+    "LifeFlow Blood Network <alerts@amardip.me>"
+  );
+  assert.equal(
+    normalizeFromHeader("LifeFlow Blood Network alerts@amardip.me"),
+    "LifeFlow Blood Network <alerts@amardip.me>"
+  );
+  assert.equal(
+    normalizeFromHeader("LifeFlow Blood Network < alerts@amardip.me >"),
+    "LifeFlow Blood Network <alerts@amardip.me>"
+  );
+  assert.equal(
+    normalizeFromHeader("[alerts@amardip.me](mailto:alerts@amardip.me)"),
+    "alerts@amardip.me"
+  );
+  assert.equal(
+    normalizeFromHeader("LifeFlow Blood Network", "LifeFlow Blood Network <onboarding@resend.dev>"),
+    "LifeFlow Blood Network <onboarding@resend.dev>"
+  );
+});
