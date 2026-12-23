@@ -102,10 +102,13 @@ async function sendRawEmail({ to, toName = "", subject, text, html, transporter 
   }
 
   if (resendKey) {
+    const resendFrom = /@(gmail|yahoo|outlook|hotmail)\.com\b/i.test(from) || from.includes("no-reply@lifeflow.app")
+      ? "LifeFlow Blood Network <onboarding@resend.dev>"
+      : from;
     const r = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${resendKey}` },
-      body: JSON.stringify({ from, to: [to], subject, html, text })
+      body: JSON.stringify({ from: resendFrom, to: [to], subject, html, text })
     });
     if (!r.ok) throw new Error(`Resend ${r.status}: ${await r.text()}`);
     return;
