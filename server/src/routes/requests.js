@@ -181,17 +181,7 @@ router.post("/track/:trackingCode/cancel", optionalAuth, cancelRequestLimiter, a
   res.json({ request: formatRequestForUser(populated, null, { byTrackingLink: true }), message: "Request cancelled." });
 }));
 
-// Single request lookup with strict field projection (IDOR-safe)
-router.get("/:id", optionalAuth, asyncHandler(async (req, res) => {
-  assertValidObjectId(req.params.id, "request ID");
-  const item = await BloodRequest.findById(req.params.id)
-    .populate("requester", "name role")
-    .populate("matchedDonors", "name bloodGroup phone verified");
-  if (!item) return res.status(404).json({ message: "Request not found" });
-  res.json({ request: formatRequestForUser(item, req.user) });
-}));
-
-// Role-aware personal / operational queue
+// Role-aware personal / operational queue (must precede /:id route)
 router.get("/mine", requireAuth, asyncHandler(async (req, res) => {
   let filter = { requester: req.user._id };
   if (["admin", "hospital"].includes(req.user.role)) {
@@ -546,6 +536,16 @@ router.patch("/:id/status", requireAuth, asyncHandler(async (req, res) => {
   io.emit("request-updated", formatRequestForUser(populated, null));
 
   res.json({ request: formatRequestForUser(populated, req.user) });
+}));
+
+// Single request lookup with strict field projection (IDOR-safe, after named routes)
+router.get("/:id", optionalAuth, asyncHandler(async (req, res) => {
+  assertValidObjectId(req.params.id, "request ID");
+  const item = await BloodRequest.findById(req.params.id)
+    .populate("requester", "name role")
+    .populate("matchedDonors", "name bloodGroup phone verified");
+  if (!item) return res.status(404).json({ message: "Request not found" });
+  res.json({ request: formatRequestForUser(item, req.user) });
 }));
 
 export default router;
